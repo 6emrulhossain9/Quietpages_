@@ -1,0 +1,392 @@
+@import "tailwindcss";
+
+:root {
+  /* Token System: Constrained 4pt Spacing Scale */
+  --space-1: 0.25rem;  /* 4px */
+  --space-2: 0.5rem;   /* 8px */
+  --space-3: 0.75rem;  /* 12px */
+  --space-4: 1rem;     /* 16px */
+  --space-6: 1.5rem;   /* 24px */
+  --space-8: 2rem;     /* 32px */
+  --space-12: 3rem;    /* 48px */
+  --space-16: 4rem;    /* 64px */
+
+  /* Constrained Radius Scale (3 distinct values) */
+  --radius-sm: 6px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+
+  /* Constrained Elevation Scale (3 distinct shadow levels) */
+  --shadow-subtle: 0 2px 6px rgba(42, 33, 27, 0.07), 0 1px 2px rgba(42, 33, 27, 0.05);
+  --shadow-book: 0 14px 34px rgba(36, 27, 20, 0.16), 0 4px 10px rgba(36, 27, 20, 0.09);
+  --shadow-lifted: 0 24px 56px rgba(28, 20, 15, 0.26), 0 8px 20px rgba(28, 20, 15, 0.14);
+
+  /* OKLCH Perceptually Uniform Color Tokens (5 functional roles, no pure #000 or #fff) */
+  --surface-canvas: oklch(0.955 0.014 78);      /* Warm Ivory Study Backdrop (#F4EFE6) */
+  --surface-paper: oklch(0.974 0.011 82);       /* Cream Notebook Paper (#FAF6F0) */
+  --surface-wood: oklch(0.915 0.022 72);        /* Warm Sand / Desk Panel (#EAE0D2) */
+  --ink-primary: oklch(0.245 0.021 52);         /* Espresso Ink (#2C241E) */
+  --ink-secondary: oklch(0.465 0.024 56);       /* Warm Umber Muted (#6B5D52) */
+  --action-primary: oklch(0.365 0.036 48);      /* Walnut Binding Primary Action (#524035) */
+  --action-accent: oklch(0.545 0.068 148);      /* Botanical Sage Accent (#5D7A62) */
+  --action-destructive: oklch(0.485 0.125 26);  /* Carmine Wax Seal Destructive (#9C3D35) */
+
+  /* Typography Tokens */
+  --font-display: 'Cormorant Garamond', Georgia, serif;
+  --font-ui: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+  --font-hand-caveat: 'Caveat', cursive;
+  --font-hand-kalam: 'Kalam', cursive;
+  --font-hand-patrick: 'Patrick Hand', cursive;
+  --font-hand-dancing: 'Dancing Script', cursive;
+  --font-hand-indie: 'Indie Flower', cursive;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--surface-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+/* Accessible Focus Ring on all interactive elements */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--action-primary);
+  outline-offset: 2px;
+}
+
+[contenteditable="true"]:focus {
+  outline: none;
+}
+
+/* Ruled, Dotted, and Blank Notebook Paper Surfaces */
+.paper-ruled {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 35px,
+    rgba(138, 118, 98, 0.22) 35px,
+    rgba(138, 118, 98, 0.22) 36px
+  );
+  background-size: 100% 36px;
+  background-position: 0 0;
+  background-attachment: local;
+}
+
+.paper-dotted {
+  background-image: radial-gradient(rgba(130, 110, 92, 0.34) 1.25px, transparent 1.25px);
+  background-size: 24px 24px;
+  background-attachment: local;
+}
+
+.paper-blank {
+  background-image: none;
+}
+
+/* Lock page body text and nested formatted spans onto the exact 36px vertical line pitch */
+.daybook-page-editor {
+  line-height: 36px;
+}
+
+.daybook-page-editor > div,
+.daybook-page-editor > p,
+.daybook-page-editor span:not(.daybook-check-text) {
+  line-height: 36px;
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+/* Interactive Notebook Checklist Rows & Checked Strikethrough */
+.daybook-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  min-height: 36px;
+  line-height: 36px;
+  margin: 0;
+  padding: 0;
+}
+
+.daybook-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 1.05rem;
+  height: 1.05rem;
+  min-width: 1.05rem;
+  margin-top: 9px;
+  border: 1.75px solid rgba(82, 64, 53, 0.58);
+  border-radius: 4px;
+  background-color: rgba(255, 252, 247, 0.72);
+  cursor: pointer;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.daybook-checkbox:checked,
+.daybook-check-item[data-checked="true"] .daybook-checkbox {
+  background-color: #617B62;
+  border-color: #617B62;
+}
+
+.daybook-checkbox:checked::after,
+.daybook-check-item[data-checked="true"] .daybook-checkbox::after {
+  content: '';
+  width: 0.32rem;
+  height: 0.58rem;
+  border-right: 2px solid #FAF6F0;
+  border-bottom: 2px solid #FAF6F0;
+  transform: rotate(42deg) translate(-0.5px, -1px);
+  display: block;
+}
+
+.daybook-check-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 36px;
+  transition: opacity 150ms ease;
+}
+
+.daybook-check-item[data-checked="true"] .daybook-check-text {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.6px;
+  opacity: 0.55;
+}
+
+@keyframes radialBloom {
+  from {
+    opacity: 0;
+    transform: translate(0px, 0px) scale(0.35);
+  }
+  to {
+    opacity: 1;
+    transform: translate(var(--rx, 0px), var(--ry, 0px)) scale(1);
+  }
+}
+
+.radial-item-bloom {
+  animation: radialBloom 180ms cubic-bezier(0.2, 0.9, 0.25, 1) forwards;
+}
+
+@keyframes voiceBarBounce {
+  0%, 100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.voice-eq-bar {
+  transform-origin: bottom center;
+  animation: voiceBarBounce 0.78s ease-in-out infinite;
+}
+
+@keyframes voicePolishingPulse {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+
+@keyframes voiceWavePolishing {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.voice-wave-polishing {
+  animation: voiceWavePolishing 0.85s ease-in-out infinite;
+}
+
+@keyframes voiceLiveCaretBlink {
+  0%, 49% {
+    opacity: 0.9;
+  }
+  50%, 100% {
+    opacity: 0.15;
+  }
+}
+
+.voice-live-anchor {
+  border-bottom: 1.5px dashed rgba(138, 107, 63, 0.45);
+  border-radius: 2px;
+  transition: opacity 160ms ease, border-color 160ms ease;
+}
+
+.voice-live-anchor[data-listening="true"]::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 0.92em;
+  margin-left: 2px;
+  vertical-align: -0.1em;
+  border-radius: 9999px;
+  background-color: currentColor;
+  animation: voiceLiveCaretBlink 1s steps(2, start) infinite;
+}
+
+.voice-live-anchor[data-polishing="true"] {
+  opacity: 0.72;
+  border-bottom-color: rgba(229, 200, 136, 0.85);
+}
+
+.voice-live-interim {
+  opacity: 0.56;
+}
+
+/* Realistic Physical Page-Turn Animations */
+@keyframes pageTurnForward {
+  0% {
+    opacity: 1;
+    transform: perspective(1800px) rotateY(0deg) translateX(0px) scale(1);
+    filter: brightness(1);
+  }
+  42% {
+    opacity: 0.92;
+    transform: perspective(1800px) rotateY(-24deg) translateX(-16px) scale(0.992);
+    filter: brightness(0.94);
+  }
+  58% {
+    opacity: 0.88;
+    transform: perspective(1800px) rotateY(16deg) translateX(12px) scale(0.994);
+    filter: brightness(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1800px) rotateY(0deg) translateX(0px) scale(1);
+    filter: brightness(1);
+  }
+}
+
+@keyframes pageTurnBackward {
+  0% {
+    opacity: 1;
+    transform: perspective(1800px) rotateY(0deg) translateX(0px) scale(1);
+    filter: brightness(1);
+  }
+  42% {
+    opacity: 0.92;
+    transform: perspective(1800px) rotateY(24deg) translateX(16px) scale(0.992);
+    filter: brightness(0.94);
+  }
+  58% {
+    opacity: 0.88;
+    transform: perspective(1800px) rotateY(-16deg) translateX(-12px) scale(0.994);
+    filter: brightness(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1800px) rotateY(0deg) translateX(0px) scale(1);
+    filter: brightness(1);
+  }
+}
+
+@keyframes pageLeafSweepNext {
+  0% {
+    opacity: 0;
+    transform: translateX(92%) scaleX(0.18) skewY(-2deg);
+  }
+  38% {
+    opacity: 0.55;
+    transform: translateX(18%) scaleX(0.42) skewY(-1deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(-85%) scaleX(0.12) skewY(0deg);
+  }
+}
+
+@keyframes pageLeafSweepPrev {
+  0% {
+    opacity: 0;
+    transform: translateX(-92%) scaleX(0.18) skewY(2deg);
+  }
+  38% {
+    opacity: 0.55;
+    transform: translateX(-18%) scaleX(0.42) skewY(1deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(85%) scaleX(0.12) skewY(0deg);
+  }
+}
+
+.animate-page-turn-next {
+  transform-origin: left center;
+  animation: pageTurnForward 440ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
+}
+
+.animate-page-turn-prev {
+  transform-origin: left center;
+  animation: pageTurnBackward 440ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
+}
+
+.animate-leaf-sweep-next {
+  animation: pageLeafSweepNext 440ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
+}
+
+.animate-leaf-sweep-prev {
+  animation: pageLeafSweepPrev 440ms cubic-bezier(0.22, 0.85, 0.32, 1) forwards;
+}
+
+/* Print / PDF Export Stylesheet */
+@media print {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #FAF6F0 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-sheet {
+    display: block !important;
+  }
+
+  .print-page-break {
+    page-break-after: always;
+    break-after: page;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

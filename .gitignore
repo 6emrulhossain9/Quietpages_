@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.cloud_accounts_store.json
+.shared_loans_store.json
+.public_social_store.json
+.session_secret
+*.tmp
+
