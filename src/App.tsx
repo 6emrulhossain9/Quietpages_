@@ -736,6 +736,23 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (extractLoanIdFromLocation(window.location.pathname, window.location.search)) return;
+    // Never overwrite Supabase OAuth PKCE (?code=) or email confirmation (#access_token= / ?token_hash=)
+    // callback parameters before Supabase finishes consuming them.
+    const urlSearchParams = new URLSearchParams(window.location.search);
+    const urlHashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const hasPendingSupabaseCallback =
+      !authResolved &&
+      Boolean(
+        urlSearchParams.get('code') ||
+          urlSearchParams.get('token_hash') ||
+          urlSearchParams.get('error') ||
+          urlSearchParams.get('error_description') ||
+          urlHashParams.get('access_token') ||
+          urlHashParams.get('refresh_token') ||
+          urlHashParams.get('error') ||
+          urlHashParams.get('error_description'),
+      );
+    if (hasPendingSupabaseCallback) return;
     // Do not overwrite /notebook/:id while waiting for cloud notebooks / public feed to finish loading
     const awaitingOpenedNotebook =
       viewMode === 'notebook' &&
@@ -977,6 +994,21 @@ export default function App() {
     syncTimersMapRef.current.set(key, timerId);
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const oauthErr =
+      searchParams.get('error_description') ||
+      hashParams.get('error_description') ||
+      searchParams.get('error') ||
+      hashParams.get('error');
+    if (oauthErr) {
+      setAuthError(oauthErr);
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
     setAuthError(null);
@@ -988,7 +1020,7 @@ export default function App() {
       setAuthError(
         msg.includes('popup-closed')
           ? 'Sign-in popup was closed before completing.'
-          : 'Could not complete Google Sign-In in this window. Use Email Sign-In below or continue on your desk.',
+          : msg,
       );
     } finally {
       setIsSigningIn(false);

@@ -7,7 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import nodemailer from 'nodemailer';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import {
   ALLOWED_PROXY_IMAGE_MIMES,
   SESSION_COOKIE_NAME,
@@ -42,6 +42,91 @@ const SHARED_LOANS_FILE = path.join(ROOT_DIR, '.shared_loans_store.json');
 const CLOUD_ACCOUNTS_FILE = path.join(ROOT_DIR, '.cloud_accounts_store.json');
 const PUBLIC_SOCIAL_FILE = path.join(ROOT_DIR, '.public_social_store.json');
 const SESSION_SECRET = getOrCreateSessionSecret(ROOT_DIR);
+
+// Cached module-scope Gemini clients (recreated only if GEMINI_API_KEY env value changes).
+let cachedGeminiKey = '';
+let cachedGeminiAi: GoogleGenAI | null = null;
+let cachedGeminiAudioAi: GoogleGenAI | null = null;
+
+function getGeminiApiKey(): string | null {
+  const key = (process.env.GEMINI_API_KEY || '').trim();
+  if (!key || key === 'MY_GEMINI_API_KEY') return null;
+  return key;
+}
+
+function getGeminiClients(apiKey: string): { ai: GoogleGenAI; audioAi: GoogleGenAI } {
+  if (cachedGeminiKey !== apiKey || !cachedGeminiAi || !cachedGeminiAudioAi) {
+    cachedGeminiKey = apiKey;
+    cachedGeminiAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    // Audio transcription (gemini-3.5-transcribe) requires v1beta on @google/genai >= 3.0.0.
+    cachedGeminiAudioAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return { ai: cachedGeminiAi, audioAi: cachedGeminiAudioAi };
+}
+
+function formatServerGeminiError(
+  err: unknown,
+  fallbackMessage: string,
+): { status: number; message: string; isTransient: boolean } {
+  const errObj = err as { status?: number; message?: string };
+  let cleanMsg = err instanceof Error ? err.message : fallbackMessage;
+  const extractInnerMessage = (raw: string): string => {
+    const trimmed = raw.trim();
+    const jsonCandidate = trimmed.startsWith('{')
+      ? trimmed
+      : trimmed.match(/\{[\s\S]*\}/)?.[0];
+    if (!jsonCandidate) return raw;
+    try {
+      const inner = JSON.parse(jsonCandidate) as {
+        error?: { message?: string; status?: string; code?: number };
+        message?: string;
+      };
+      if (inner?.error?.message) return String(inner.error.message);
+      if (inner?.message) return String(inner.message);
+    } catch {
+      // ignore malformed JSON snippet
+    }
+    return raw;
+  };
+  let prev = '';
+  for (let depth = 0; depth < 3 && cleanMsg !== prev; depth += 1) {
+    prev = cleanMsg;
+    cleanMsg = extractInnerMessage(cleanMsg);
+  }
+  cleanMsg = cleanMsg.replace(/\\n/g, ' ').replace(/\s+/g, ' ').trim();
+  const status = errObj?.status && errObj.status >= 400 ? errObj.status : 502;
+  const isTransient =
+    status === 429 ||
+    status === 503 ||
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|try again later/i.test(cleanMsg);
+  if (
+    status === 400 && /API_KEY_INVALID|api key/i.test(cleanMsg) ||
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|PERMISSION_DENIED/i.test(cleanMsg)
+  ) {
+    return {
+      status: status >= 400 ? status : 403,
+      isTransient: false,
+      message: `Gemini API key issue (${cleanMsg}). Please verify GEMINI_API_KEY in Vercel Environment Variables.`,
+    };
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED/i.test(cleanMsg)) {
+    return {
+      status: 429,
+      isTransient: true,
+      message: `Gemini rate or quota limit reached (${cleanMsg}). Please wait a moment.`,
+    };
+  }
+  return { status, isTransient, message: cleanMsg || fallbackMessage };
+}
 
 const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
@@ -1231,65 +1316,114 @@ export function createApiApp(): express.Express {
         polishSpokenTranscriptLocal(browserDraft),
         hasBrowserDraft,
       );
-      const apiKey = process.env.GEMINI_API_KEY;
+      const hasAudioInput =
+        typeof audioBase64 === 'string' && audioBase64.length > 64;
+      const apiKey = getGeminiApiKey();
 
-      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-        res.json({
-          ok: true,
-          text: fallbackPolished,
-          source: fallbackPolished ? 'local-polisher' : 'empty',
+      if (!apiKey) {
+        if (fallbackPolished) {
+          res.json({
+            ok: true,
+            text: fallbackPolished,
+            source: 'local-polisher',
+          });
+          return;
+        }
+        res.status(503).json({
+          error:
+            'Voice transcription requires GEMINI_API_KEY in Vercel Environment Variables.',
         });
         return;
       }
 
-      const ai = new GoogleGenAI({ apiKey });
+      const { ai, audioAi } = getGeminiClients(apiKey);
       let audioTranscript = '';
+      let lastSttError: unknown = null;
+      let sttSaidNoSpeech = false;
 
-      if (audioBase64 && typeof audioBase64 === 'string' && audioBase64.length > 64) {
+      if (hasAudioInput && audioBase64) {
         const cleanBase64 = audioBase64.includes(',')
           ? audioBase64.split(',')[1]
           : audioBase64;
         const normalizedMime = (mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
-        const sttModels: Array<'gemini-3.5-transcribe' | 'gemini-3.1-flash-lite'> = [
-          'gemini-3.5-transcribe',
-          'gemini-3.1-flash-lite',
-        ];
-        for (const sttModel of sttModels) {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), isLiveChunkMode ? 9000 : 14000);
-          try {
-            const sttResp = await ai.models.generateContent({
-              model: sttModel,
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: normalizedMime,
+        const sttPrompt =
+          'Transcribe ONLY clear human speech heard in this audio. Never guess, invent, or hallucinate words during silence, breathing, clicks, typing, or background noise. If there is no clear human speech, output the exact token [[NO_SPEECH]] and nothing else. Otherwise output only the exact spoken words with natural punctuation and capitalization, removing only filler hesitations (um, uh) and accidental immediate word repeats.';
+
+        const sttAttempts: Array<{
+          label: string;
+          run: (signal: AbortSignal) => Promise<string>;
+        }> = [
+          {
+            label: 'gemini-3.5-transcribe',
+            run: async (signal) => {
+              const interaction = await audioAi.interactions.create(
+                {
+                  model: 'gemini-3.5-transcribe',
+                  input: [
+                    {
+                      type: 'audio',
+                      mime_type: normalizedMime,
                       data: cleanBase64,
                     },
-                  },
-                  {
-                    text: 'Transcribe ONLY clear human speech heard in this audio. Never guess, invent, or hallucinate words during silence, breathing, clicks, typing, or background noise. If there is no clear human speech, output the exact token [[NO_SPEECH]] and nothing else. Otherwise output only the exact spoken words with natural punctuation and capitalization, removing only filler hesitations (um, uh) and accidental immediate word repeats.',
-                  },
-                ],
-              },
-              config: {
-                temperature: 0,
-                abortSignal: controller.signal,
-              },
-            });
-            const rawStt = (sttResp.text || '').trim();
+                    {
+                      type: 'text',
+                      text: sttPrompt,
+                    },
+                  ],
+                  store: false,
+                },
+                { signal },
+              );
+              return (interaction.output_text || '').trim();
+            },
+          },
+          {
+            label: 'gemini-3.5-flash-lite',
+            run: async (signal) => {
+              const interaction = await ai.interactions.create(
+                {
+                  model: 'gemini-3.5-flash-lite',
+                  input: [
+                    {
+                      type: 'audio',
+                      mime_type: normalizedMime,
+                      data: cleanBase64,
+                    },
+                    {
+                      type: 'text',
+                      text: sttPrompt,
+                    },
+                  ],
+                  generation_config: { thinking_level: 'minimal' },
+                  store: false,
+                },
+                { signal },
+              );
+              return (interaction.output_text || '').trim();
+            },
+          },
+        ];
+
+        for (const attempt of sttAttempts) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), isLiveChunkMode ? 9000 : 16000);
+          try {
+            const rawStt = await attempt.run(controller.signal);
             if (/\[\[\s*NO[_\s-]*SPEECH\s*\]\]/i.test(rawStt)) {
+              sttSaidNoSpeech = true;
               audioTranscript = '';
+              lastSttError = null;
               break;
             }
             const cleanStt = sanitizeServerVoiceTranscript(rawStt, hasBrowserDraft);
             if (cleanStt) {
               audioTranscript = cleanStt;
+              lastSttError = null;
               break;
             }
-          } catch {
-            // Try fallback STT model
+            lastSttError = null;
+          } catch (err) {
+            lastSttError = err;
           } finally {
             clearTimeout(timer);
           }
@@ -1298,6 +1432,14 @@ export function createApiApp(): express.Express {
 
       const primaryTranscript = audioTranscript || browserDraft;
       if (!primaryTranscript) {
+        if (lastSttError && !sttSaidNoSpeech) {
+          const formatted = formatServerGeminiError(
+            lastSttError,
+            'Could not transcribe audio right now. Please try again.',
+          );
+          res.status(formatted.status).json({ error: formatted.message });
+          return;
+        }
         res.json({ ok: true, text: '', source: 'empty' });
         return;
       }
@@ -1316,22 +1458,19 @@ export function createApiApp(): express.Express {
       }
 
       const polishModels: Array<{
-        model: 'gemini-3.1-flash-lite' | 'gemini-4-hydrogen';
-        thinkingLevel: ThinkingLevel;
+        model: 'gemini-3.5-flash-lite' | 'gemini-helium';
+        thinkingLevel: 'minimal' | 'low';
         timeoutMs: number;
-        allowTemperature: boolean;
       }> = [
         {
-          model: 'gemini-3.1-flash-lite',
-          thinkingLevel: ThinkingLevel.MINIMAL,
+          model: 'gemini-3.5-flash-lite',
+          thinkingLevel: 'minimal',
           timeoutMs: 4200,
-          allowTemperature: true,
         },
         {
-          model: 'gemini-4-hydrogen',
-          thinkingLevel: ThinkingLevel.LOW,
+          model: 'gemini-helium',
+          thinkingLevel: 'low',
           timeoutMs: 6500,
-          allowTemperature: false,
         },
       ];
 
@@ -1339,18 +1478,18 @@ export function createApiApp(): express.Express {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), candidate.timeoutMs);
         try {
-          const polishResp = await ai.models.generateContent({
-            model: candidate.model,
-            contents: `Format this spoken dictation with accurate punctuation and capitalization. Strictly preserve the speaker's exact words, meaning, and sentence order—do NOT rewrite, paraphrase, embellish, or invent any words. Remove only filler sounds ("um", "uh") and accidental immediate word repeats, and convert spoken punctuation commands ("comma", "period", "question mark", "exclamation point", "new line", "new paragraph"). If the input contains no actual spoken words, output [[NO_SPEECH]]. Return ONLY the cleaned text with no quotes or commentary.\n\nTranscript:\n${primaryTranscript}`,
-            config: {
-              ...(candidate.allowTemperature ? { temperature: 0 } : {}),
-              abortSignal: controller.signal,
-              thinkingConfig: {
-                thinkingLevel: candidate.thinkingLevel,
+          const polishResp = await ai.interactions.create(
+            {
+              model: candidate.model,
+              input: `Format this spoken dictation with accurate punctuation and capitalization. Strictly preserve the speaker's exact words, meaning, and sentence order—do NOT rewrite, paraphrase, embellish, or invent any words. Remove only filler sounds ("um", "uh") and accidental immediate word repeats, and convert spoken punctuation commands ("comma", "period", "question mark", "exclamation point", "new line", "new paragraph"). If the input contains no actual spoken words, output [[NO_SPEECH]]. Return ONLY the cleaned text with no quotes or commentary.\n\nTranscript:\n${primaryTranscript}`,
+              generation_config: {
+                thinking_level: candidate.thinkingLevel,
               },
+              store: false,
             },
-          });
-          const rawPolished = (polishResp.text || '').trim();
+            { signal: controller.signal },
+          );
+          const rawPolished = (polishResp.output_text || '').trim();
           if (/\[\[\s*NO[_\s-]*SPEECH\s*\]\]/i.test(rawPolished)) {
             res.json({ ok: true, text: '', source: 'empty' });
             return;
@@ -1360,7 +1499,7 @@ export function createApiApp(): express.Express {
             res.json({
               ok: true,
               text: polished,
-              source: audioTranscript ? 'gemini-3.5-transcribe' : 'gemini-whisper-flow',
+              source: 'gemini-whisper-flow',
             });
             return;
           }
@@ -1380,14 +1519,22 @@ export function createApiApp(): express.Express {
         text: finalFallback,
         source: finalFallback ? 'local-polisher' : 'empty',
       });
-    } catch {
+    } catch (err) {
       const raw = (req.body as { rawTranscript?: string })?.rawTranscript || '';
       const safeFallback = sanitizeServerVoiceTranscript(polishSpokenTranscriptLocal(raw), Boolean(raw.trim()));
-      res.json({
-        ok: true,
-        text: safeFallback,
-        source: safeFallback ? 'local-polisher' : 'empty',
-      });
+      if (safeFallback) {
+        res.json({
+          ok: true,
+          text: safeFallback,
+          source: 'local-polisher',
+        });
+        return;
+      }
+      const formatted = formatServerGeminiError(
+        err,
+        'Voice transcription failed. Please try again.',
+      );
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
@@ -2228,55 +2375,8 @@ export function createApiApp(): express.Express {
       req.body?.stream !== false ||
       Boolean(req.headers.accept && req.headers.accept.includes('text/event-stream'));
 
-    const formatGeminiError = (err: unknown): { status: number; message: string; isTransient: boolean } => {
-      const errObj = err as { status?: number; message?: string };
-      let cleanMsg =
-        err instanceof Error ? err.message : 'Unable to generate notebook summary right now.';
-      const extractInnerMessage = (raw: string): string => {
-        const trimmed = raw.trim();
-        const jsonCandidate = trimmed.startsWith('{')
-          ? trimmed
-          : trimmed.match(/\{[\s\S]*\}/)?.[0];
-        if (!jsonCandidate) return raw;
-        try {
-          const inner = JSON.parse(jsonCandidate) as {
-            error?: { message?: string; status?: string; code?: number };
-            message?: string;
-          };
-          if (inner?.error?.message) return String(inner.error.message);
-          if (inner?.message) return String(inner.message);
-        } catch {
-          // ignore malformed JSON snippet
-        }
-        return raw;
-      };
-      let prev = '';
-      for (let depth = 0; depth < 3 && cleanMsg !== prev; depth += 1) {
-        prev = cleanMsg;
-        cleanMsg = extractInnerMessage(cleanMsg);
-      }
-      cleanMsg = cleanMsg.replace(/\\n/g, ' ').replace(/\s+/g, ' ').trim();
-      const status = errObj?.status && errObj.status >= 400 ? errObj.status : 502;
-      const isTransient =
-        status === 429 ||
-        status === 503 ||
-        /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|try again later/i.test(cleanMsg);
-      if (status === 400 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(cleanMsg)) {
-        return {
-          status,
-          isTransient: false,
-          message: `Gemini API key issue (${cleanMsg}). Please verify GEMINI_API_KEY in environment variables.`,
-        };
-      }
-      if (status === 429 || /RESOURCE_EXHAUSTED/i.test(cleanMsg)) {
-        return {
-          status: 429,
-          isTransient: true,
-          message: `Gemini rate or quota limit reached (${cleanMsg}). Please wait a moment.`,
-        };
-      }
-      return { status, isTransient, message: cleanMsg };
-    };
+    const formatGeminiError = (err: unknown) =>
+      formatServerGeminiError(err, 'Unable to generate notebook summary right now.');
 
     try {
       const { notebookTitle, scope, format, pages, includeHandwriting } = req.body as {
@@ -2302,10 +2402,10 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      const apiKey = getGeminiApiKey();
+      if (!apiKey) {
         const msg =
-          'Gemini API key is not configured. Please add GEMINI_API_KEY to your environment variables to summarize entries.';
+          'Gemini API key is not configured. Please add GEMINI_API_KEY to your Vercel Environment Variables to summarize entries.';
         if (wantsStream) {
           res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
           res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2332,8 +2432,11 @@ export function createApiApp(): express.Express {
         })
         .join('\n\n---\n\n');
 
-      const ai = new GoogleGenAI({ apiKey });
-      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+      const { ai } = getGeminiClients(apiKey);
+      const inputBlocks: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; mime_type: string; data: string }
+      > = [];
 
       if (includeHandwriting) {
         const sketchedPages = pages
@@ -2344,11 +2447,10 @@ export function createApiApp(): express.Express {
             const [meta, base64Data] = pageWithCanvas.handwritingPreviewDataUrl.split(',');
             const mimeMatch = meta.match(/data:(image\/[a-zA-Z0-9+.-]+);base64/);
             if (base64Data && mimeMatch) {
-              parts.push({
-                inlineData: {
-                  mimeType: mimeMatch[1],
-                  data: base64Data,
-                },
+              inputBlocks.push({
+                type: 'image',
+                mime_type: mimeMatch[1],
+                data: base64Data,
               });
             }
           }
@@ -2366,15 +2468,16 @@ export function createApiApp(): express.Express {
 
       const summaryPrompt = `Give a clear, objective, factual summary of these ${scope || 'notebook'} pages from "${notebookTitle || 'Daybook'}". State the concrete facts, events, tasks, ideas, subjects, and details actually written or drawn in the pages—do NOT use poetic or vague filler phrasing.\n\nFormat instructions:\n${formatInstructions[requestedFormat]}\n\nPages:\n${combinedText}`;
 
-      parts.push({ text: summaryPrompt });
+      inputBlocks.push({ type: 'text', text: summaryPrompt });
 
       const modelCandidates: Array<{
-        model: string;
-        thinkingLevel: ThinkingLevel;
+        model: 'gemini-helium' | 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen';
+        thinkingLevel: 'minimal' | 'low';
         firstChunkTimeoutMs: number;
       }> = [
-        { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, firstChunkTimeoutMs: 9000 },
-        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, firstChunkTimeoutMs: 12000 },
+        { model: 'gemini-helium', thinkingLevel: 'minimal', firstChunkTimeoutMs: 10000 },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', firstChunkTimeoutMs: 10000 },
+        { model: 'gemini-4-hydrogen', thinkingLevel: 'low', firstChunkTimeoutMs: 14000 },
       ];
 
       if (wantsStream) {
@@ -2412,29 +2515,34 @@ export function createApiApp(): express.Express {
             const totalAttemptTimer = setTimeout(() => {
               timedOutWaitingForChunk = true;
               attemptController.abort(new Error('Gemini streaming response timed out'));
-            }, 25000);
+            }, 30000);
 
             try {
-              const streamResponse = await ai.models.generateContentStream({
-                model: candidate.model,
-                contents: { parts },
-                config: {
-                  abortSignal: attemptController.signal,
-                  systemInstruction:
+              const streamResponse = await ai.interactions.create(
+                {
+                  model: candidate.model,
+                  input: inputBlocks,
+                  system_instruction:
                     'You are an accurate, fast, factual notebook summarizer. Follow the requested output structure immediately from the first token with zero preamble.',
-                  thinkingConfig: {
-                    thinkingLevel: candidate.thinkingLevel,
+                  generation_config: {
+                    thinking_level: candidate.thinkingLevel,
                   },
+                  stream: true,
+                  store: false,
                 },
-              });
+                { signal: attemptController.signal },
+              );
 
-              for await (const chunk of streamResponse) {
+              for await (const event of streamResponse) {
                 if (clientClosed) break;
-                const textChunk = chunk.text;
-                if (textChunk) {
+                if (
+                  event.event_type === 'step.delta' &&
+                  event.delta.type === 'text' &&
+                  event.delta.text
+                ) {
                   if (!emittedAnyChunk) clearTimeout(firstChunkTimer);
                   emittedAnyChunk = true;
-                  res.write(`data: ${JSON.stringify({ type: 'chunk', text: textChunk })}\n\n`);
+                  res.write(`data: ${JSON.stringify({ type: 'chunk', text: event.delta.text })}\n\n`);
                 }
               }
               lastError = null;
@@ -2443,11 +2551,11 @@ export function createApiApp(): express.Express {
               lastError = candidateErr;
               const formatted = formatGeminiError(candidateErr);
               const hasNext = i + 1 < modelCandidates.length;
-              const canRetry =
-                !emittedAnyChunk &&
-                !clientClosed &&
-                hasNext &&
-                (formatted.isTransient || timedOutWaitingForChunk);
+              const isModelUnavailable =
+                formatted.status === 404 ||
+                formatted.isTransient ||
+                timedOutWaitingForChunk;
+              const canRetry = !emittedAnyChunk && !clientClosed && hasNext && isModelUnavailable;
               if (canRetry) {
                 await new Promise((r) => setTimeout(r, 200));
                 continue;
@@ -2483,7 +2591,7 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+      let rawText = '{}';
       for (let i = 0; i < modelCandidates.length; i += 1) {
         const candidate = modelCandidates[i];
         const controller = new AbortController();
@@ -2491,46 +2599,57 @@ export function createApiApp(): express.Express {
         const timeoutHandle = setTimeout(() => {
           timedOut = true;
           controller.abort(new Error('Gemini summary request timed out'));
-        }, 12000);
+        }, 16000);
         try {
-          response = await ai.models.generateContent({
-            model: candidate.model,
-            contents: { parts },
-            config: {
-              abortSignal: controller.signal,
-              systemInstruction:
+          const interaction = await ai.interactions.create(
+            {
+              model: candidate.model,
+              input: inputBlocks,
+              system_instruction:
                 'You are an accurate, factual notebook summarizer. Extract concrete events, decisions, tasks, facts, and topics directly from the provided pages.',
-              thinkingConfig: {
-                thinkingLevel: candidate.thinkingLevel,
+              generation_config: {
+                thinking_level: candidate.thinkingLevel,
               },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                required: ['overview', 'points', 'actionItems', 'themes', 'highlights'],
-                properties: {
-                  overview: { type: Type.STRING },
-                  points: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  actionItems: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  themes: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  highlights: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      required: ['pageNumber', 'note'],
-                      properties: {
-                        pageNumber: { type: Type.INTEGER },
-                        note: { type: Type.STRING },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                  type: 'object',
+                  required: ['overview', 'points', 'actionItems', 'themes', 'highlights'],
+                  properties: {
+                    overview: { type: 'string' },
+                    points: { type: 'array', items: { type: 'string' } },
+                    actionItems: { type: 'array', items: { type: 'string' } },
+                    themes: { type: 'array', items: { type: 'string' } },
+                    highlights: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        required: ['pageNumber', 'note'],
+                        properties: {
+                          pageNumber: { type: 'integer' },
+                          note: { type: 'string' },
+                        },
                       },
                     },
                   },
                 },
               },
+              store: false,
             },
-          });
+            { signal: controller.signal },
+          );
+          rawText = (interaction.output_text ?? '{}')
+            .trim()
+            .replace(/^```(?:json)?\s*/i, '')
+            .replace(/\s*```$/i, '')
+            .trim();
           break;
         } catch (candidateErr) {
           const formatted = formatGeminiError(candidateErr);
-          if ((formatted.isTransient || timedOut) && i + 1 < modelCandidates.length) {
+          const isModelUnavailable =
+            formatted.status === 404 || formatted.isTransient || timedOut;
+          if (isModelUnavailable && i + 1 < modelCandidates.length) {
             await new Promise((r) => setTimeout(r, 200));
             continue;
           }
@@ -2543,11 +2662,6 @@ export function createApiApp(): express.Express {
         }
       }
 
-      const rawText = (response?.text ?? '{}')
-        .trim()
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
       const parsed = JSON.parse(rawText || '{}') as {
         overview?: string;
         points?: string[];

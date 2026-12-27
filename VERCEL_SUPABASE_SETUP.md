@@ -28,4 +28,11 @@ All UI, UX, styling, and features remain identical. Backend storage, auth, and A
 
 ## Notes
 - Real-time voice streaming uses WebSockets (`/ws/voice-transcribe`) on local Node dev (`npm run dev`), and automatically falls back to `POST /api/journal/transcribe` on Vercel serverless.
+- Voice typing and notebook summaries both use `GEMINI_API_KEY` on the server (set it in **Vercel -> Project Settings -> Environment Variables**).
 - Before Supabase environment variables are configured, the app runs gracefully in guest/local mode using `localStorage`.
+
+## Troubleshooting Email Verification & Google OAuth
+- **No confirmation email received from Supabase**: Check **Supabase Dashboard -> Logs -> Auth Logs** for SMTP errors, confirm your **Sender email** matches your SMTP domain/account, check spam/junk folders, verify **Authentication -> Providers -> Email -> Confirm email** is enabled, and confirm your Vercel domain is listed under **Authentication -> URL Configuration -> Redirect URLs**.
+- **6-digit code vs confirmation link**: Supabase's default **Confirm signup** email template sends a confirmation link (`{{ .ConfirmationURL }}`). To also show a 6-digit code in emails, include `{{ .Token }}` in that template.
+- **Google OAuth**: Ensure your Google callback URI matches `https://<your-project-ref>.supabase.co/auth/v1/callback`, and your Vercel domain (e.g., `https://your-app.vercel.app`) is added to Supabase **Site URL** and **Redirect URLs**.
+

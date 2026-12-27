@@ -2986,6 +2986,11 @@ export function AuthChoiceModal({
           password: passwordInput,
           displayName: nameInput.trim() || emailInput.split('@')[0] || 'Writer',
         });
+        if (res.autoSignedIn) {
+          setDispatchInfo(null);
+          onClose();
+          return;
+        }
         setDispatchInfo(res);
         setEmailMode('verify');
       } else {

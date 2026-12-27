@@ -1419,8 +1419,8 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
 
           // Adaptive ambient noise floor: tracks quiet room hum slowly while ignoring active speech peaks
           const currentFloor = noiseFloorRef.current;
-          const speechRmsThreshold = Math.max(0.022, currentFloor * 2.15);
-          const isVoiceActive = rms >= speechRmsThreshold && rawSpectralEnergy >= 0.1;
+          const speechRmsThreshold = Math.max(0.014, currentFloor * 1.85);
+          const isVoiceActive = rms >= speechRmsThreshold && rawSpectralEnergy >= 0.06;
 
           if (isVoiceActive) {
             speechFramesRef.current += 1;
@@ -2092,12 +2092,16 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
           if (hasRecentBrowserSpeech) return;
 
           const newSpeechFrames = speechFramesRef.current - speechFramesAtLastLiveChunkRef.current;
-          if (newSpeechFrames < 6 || peakRmsRef.current < 0.025 || audioChunksRef.current.length === 0) {
+          const hasAnalyserSpeech = newSpeechFrames >= 3 && peakRmsRef.current >= 0.014;
+          if ((!hasAnalyserActiveRef.current || !hasAnalyserSpeech) && hasAnalyserActiveRef.current) {
+            return;
+          }
+          if (audioChunksRef.current.length === 0) {
             return;
           }
 
           const snapshotBlob = new Blob(audioChunksRef.current, { type: activeRecorderMime });
-          if (snapshotBlob.size < 1000) return;
+          if (snapshotBlob.size < 1800) return;
 
           speechFramesAtLastLiveChunkRef.current = speechFramesRef.current;
           liveChunkInFlightRef.current = true;
@@ -2124,7 +2128,15 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
                 mode: 'live',
               }),
             });
-            if (!resp.ok || !voiceActiveIntentRef.current || voiceStoppingRef.current) return;
+            if (!resp.ok || !voiceActiveIntentRef.current || voiceStoppingRef.current) {
+              if (!resp.ok && voiceActiveIntentRef.current && !voiceStoppingRef.current) {
+                const errPayload = (await resp.json().catch(() => ({}))) as { error?: string };
+                if (errPayload.error) {
+                  setVoiceError(errPayload.error);
+                }
+              }
+              return;
+            }
 
             const data = (await resp.json()) as { text?: string };
             const liveText = sanitizeVoiceTranscriptResult(data.text || '', false);
@@ -2374,13 +2386,14 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
         spokenDraftRef.current.trim();
 
       const elapsedMs = Date.now() - voiceStartTimeRef.current;
-      const detectedAudioSpeech =
-        hasAnalyserActiveRef.current &&
-        speechFramesRef.current >= 7 &&
-        peakRmsRef.current >= 0.025;
+      const hasRecordedAudio = Boolean(audioBase64 && audioBase64.length > 2000);
+      const detectedAudioSpeech = hasAnalyserActiveRef.current
+        ? speechFramesRef.current >= 3 && peakRmsRef.current >= 0.014
+        : hasRecordedAudio && elapsedMs > 500;
+      const canSendAudioToStt = Boolean(audioBase64 && (detectedAudioSpeech || (hasRecordedAudio && elapsedMs > 700)));
 
-      // CRITICAL SILENCE GUARD: Never send silent/background-noise recordings to STT or insert fake text
-      if (!rawInput && !detectedAudioSpeech) {
+      // Silence guard: skip empty recordings that have neither transcript text nor usable audio
+      if (!rawInput && !canSendAudioToStt) {
         removeLiveVoiceAnchor();
         if (elapsedMs > 900) {
           setVoiceError('No speech detected.');
@@ -2402,19 +2415,20 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
         polishSpokenTranscript(rawInput),
         Boolean(rawInput),
       );
+      let serverTranscribeError: string | null = null;
 
       // Instant commit when Gemini Live already streamed accurate real-time text!
       // Only make a fast single HTTP pass if we have no Gemini Live text yet (raw browser draft or audio-only fallback).
-      if (!hasFastLiveTranscript && (audioBase64 || rawInput)) {
+      if (!hasFastLiveTranscript && (canSendAudioToStt || rawInput)) {
         const abortCtrl = new AbortController();
-        const fetchTimer = window.setTimeout(() => abortCtrl.abort(), rawInput ? 3500 : 12000);
+        const fetchTimer = window.setTimeout(() => abortCtrl.abort(), rawInput ? 4500 : 18000);
         try {
           const resp = await fetch('/api/journal/transcribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             signal: abortCtrl.signal,
             body: JSON.stringify({
-              audioBase64: detectedAudioSpeech && audioBase64 ? audioBase64 : undefined,
+              audioBase64: canSendAudioToStt ? audioBase64 : undefined,
               mimeType,
               rawTranscript: rawInput,
             }),
@@ -2430,9 +2444,16 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
             } else if (!rawInput) {
               finalPolishedText = '';
             }
+          } else {
+            const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+            serverTranscribeError =
+              errData.error || 'Voice transcription service returned an error. Please try again.';
           }
         } catch {
-          // fallback instantaneously to deterministic polishSpokenTranscript
+          // fallback instantaneously to deterministic polishSpokenTranscript if browser draft exists
+          if (!rawInput) {
+            serverTranscribeError = 'Voice transcription timed out. Please try again.';
+          }
         } finally {
           window.clearTimeout(fetchTimer);
         }
@@ -2442,7 +2463,9 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
         insertDictatedTextIntoEditor(finalPolishedText);
       } else {
         removeLiveVoiceAnchor();
-        if (elapsedMs > 900) {
+        if (serverTranscribeError) {
+          setVoiceError(serverTranscribeError);
+        } else if (elapsedMs > 900) {
           setVoiceError('No speech detected.');
         }
       }

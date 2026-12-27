@@ -56,7 +56,11 @@ async function startServer() {
       return;
     }
 
-    const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+    const ai = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
 
     let liveSession: Awaited<ReturnType<typeof ai.live.connect>> | null = null;
     let isClosed = false;

@@ -53,6 +53,10 @@ export const WelcomeCoverScreen: React.FC<WelcomeCoverScreenProps> = ({
           password,
           displayName: displayName.trim() || email.split('@')[0] || 'Writer',
         });
+        if (result.autoSignedIn) {
+          setDispatchInfo(null);
+          return;
+        }
         setDispatchInfo(result);
         setEmailMode('verify');
       } else if (emailMode === 'verify') {

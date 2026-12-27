@@ -132,7 +132,8 @@ function isGoogleUser(user: User): boolean {
   const appMeta = user.app_metadata as { provider?: string; providers?: string[] } | undefined;
   return Boolean(
     appMeta?.provider === 'google' ||
-      (Array.isArray(appMeta?.providers) && appMeta.providers.includes('google')),
+      (Array.isArray(appMeta?.providers) && appMeta.providers.includes('google')) ||
+      user.identities?.some((identity) => identity.provider === 'google'),
   );
 }
 
@@ -268,6 +269,7 @@ export interface EmailVerificationDispatchResult {
   firebaseEmailSent: boolean;
   smtpDelivered: boolean;
   firebaseProjectId: string;
+  autoSignedIn?: boolean;
 }
 
 export async function sendEmailSignupVerificationCode(params: {
@@ -276,7 +278,7 @@ export async function sendEmailSignupVerificationCode(params: {
   displayName: string;
 }): Promise<EmailVerificationDispatchResult> {
   const cleanEmail = params.email.trim().toLowerCase();
-  let supabaseEmailSent = false;
+  const redirectTo = typeof window !== 'undefined' ? window.location.origin : undefined;
 
   if (supabase) {
     const { data, error } = await supabase.auth.signUp({
@@ -287,50 +289,89 @@ export async function sendEmailSignupVerificationCode(params: {
           full_name: params.displayName.trim(),
           display_name: params.displayName.trim(),
         },
-        emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+        emailRedirectTo: redirectTo,
       },
     });
-    if (!error && data.user) {
-      supabaseEmailSent = true;
-      if (data.session) {
-        currentSupabaseSession = data.session;
-        currentSupabaseUser = data.user;
-      }
-    } else if (error && /already registered/i.test(error.message)) {
-      try {
-        await supabase.auth.resend({
+
+    if (error) {
+      if (/already registered|user already exists/i.test(error.message)) {
+        const resendRes = await supabase.auth.resend({
           type: 'signup',
           email: cleanEmail,
+          options: { emailRedirectTo: redirectTo },
         });
-        supabaseEmailSent = true;
-      } catch {
-        // fallback to server SMTP code flow
+        if (resendRes.error) {
+          throw new Error(
+            'An account with this email already exists. Try signing in instead, or check your inbox for the earlier confirmation email.',
+          );
+        }
+        return {
+          email: cleanEmail,
+          firebaseEmailSent: true,
+          smtpDelivered: false,
+          firebaseProjectId: supabaseUrl,
+        };
       }
+      if (/error sending confirmation email/i.test(error.message)) {
+        throw new Error(
+          'Supabase could not send the confirmation email via your SMTP server. Check your SMTP host, port, credentials, and Supabase Auth Logs.',
+        );
+      }
+      throw new Error(error.message || 'Could not create your account right now.');
     }
+
+    // Supabase returns a synthetic user with empty identities when "Confirm email" is ON
+    // and the email is already registered (it intentionally does NOT send another email).
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      throw new Error(
+        'An account with this email already exists. Please sign in instead or check your inbox for an earlier verification link.',
+      );
+    }
+
+    if (data.user && data.session) {
+      // "Confirm email" is disabled in Supabase, so the user is already signed in.
+      currentSupabaseSession = data.session;
+      currentSupabaseUser = data.user;
+      const account = userToAuthAccount(data.user);
+      setStoredEmailSession(account);
+      setCachedAuthAccount(account);
+      notifyAuthListeners(true);
+      return {
+        email: cleanEmail,
+        firebaseEmailSent: true,
+        smtpDelivered: true,
+        firebaseProjectId: supabaseUrl,
+        autoSignedIn: true,
+      };
+    }
+
+    if (data.user) {
+      return {
+        email: cleanEmail,
+        firebaseEmailSent: true,
+        smtpDelivered: false,
+        firebaseProjectId: supabaseUrl,
+      };
+    }
+
+    throw new Error('Could not complete sign-up. Please check your Supabase Email Auth settings.');
   }
 
-  let smtpDelivered = false;
-  try {
-    const res = await fetch('/api/auth/email/send-code', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-    });
-    const data = await res.json().catch(() => ({}));
-    smtpDelivered = Boolean(data.smtpDelivered);
-    if (!res.ok && !supabaseEmailSent) {
-      throw new Error(data.error || 'Could not send verification email.');
-    }
-  } catch (err) {
-    if (!supabaseEmailSent) {
-      throw err;
-    }
+  // Fallback only when Supabase env vars are not configured (local/custom SMTP mode)
+  const res = await fetch('/api/auth/email/send-code', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Could not send verification email.');
   }
 
   return {
     email: cleanEmail,
-    firebaseEmailSent: supabaseEmailSent,
-    smtpDelivered,
+    firebaseEmailSent: false,
+    smtpDelivered: Boolean(data.smtpDelivered),
     firebaseProjectId: supabaseUrl,
   };
 }
@@ -412,10 +453,19 @@ export async function verifyEmailSignupCode(params: {
         notifyAuthListeners(true);
         return account;
       }
+      if (error) {
+        throw new Error(
+          error.message ||
+            'Invalid or expired verification code. Check your email for the 6-digit code or click the verification link.',
+        );
+      }
     }
+    throw new Error(
+      'Enter the 6-digit code from your email, or click the verification link in your inbox and press "I clicked the verification link".',
+    );
   }
 
-  // 3. Fallback to optional custom SMTP 6-digit verification code endpoint
+  // 3. Fallback to optional custom SMTP 6-digit verification code endpoint when Supabase is not configured
   const res = await fetch('/api/auth/email/verify-code', {
     method: 'POST',
     credentials: 'same-origin',
@@ -507,9 +557,26 @@ export async function signInWithEmailPassword(params: {
         'Please verify your email address via the link or 6-digit code sent to your inbox before signing in.',
       );
     }
+    if (error) {
+      if (/email not confirmed/i.test(error.message)) {
+        await supabase.auth
+          .resend({
+            type: 'signup',
+            email: cleanEmail,
+            options: {
+              emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+            },
+          })
+          .catch(() => {});
+        throw new Error(
+          'Your email is not confirmed yet. Check your inbox (and spam folder) for the confirmation email, or verify your SMTP settings in Supabase Auth Logs.',
+        );
+      }
+      throw new Error(error.message || 'Invalid email or password.');
+    }
   }
 
-  // 2. Check optional custom SMTP server-verified email account
+  // 2. Check optional custom SMTP server-verified email account when Supabase is not configured
   const res = await fetch('/api/auth/email/signin', {
     method: 'POST',
     credentials: 'same-origin',
