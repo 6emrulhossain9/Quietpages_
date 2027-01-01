@@ -1595,7 +1595,7 @@ export function createApiApp(): express.Express {
       res.json({ ok: true, email: cleanEmail, smtpDelivered });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Could not send verification email.',
+        error: 'Could not send verification email.',
       });
     }
   });
@@ -1667,7 +1667,7 @@ export function createApiApp(): express.Express {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Verification failed.',
+        error: 'Verification failed.',
       });
     }
   });
@@ -1716,7 +1716,7 @@ export function createApiApp(): express.Express {
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Sign-in failed.',
+        error: 'Sign-in failed.',
       });
     }
   });
@@ -2357,7 +2357,7 @@ export function createApiApp(): express.Express {
       res.send(buffer);
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to fetch remote image.',
+        error: 'Unable to fetch remote image.',
       });
     } finally {
       clearTimeout(timeout);
