@@ -544,3 +544,144 @@ export function sanitizeSharedLoanDeliveryPayload<
   };
 }
 
+const VALID_NOTEBOOK_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_RASTER_DATA_URL_PATTERN =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/=\s]+$/i;
+
+/**
+ * Validates that a notebook identifier uses a safe character set and bounded length.
+ */
+export function isValidNotebookId(notebookId: unknown): notebookId is string {
+  return typeof notebookId === 'string' && VALID_NOTEBOOK_ID_PATTERN.test(notebookId);
+}
+
+/**
+ * Validates that an image URL uses only http(s) or a raster base64 data URI (blocking javascript:, vbscript:, data:text/html, data:image/svg+xml).
+ */
+export function isSafeImageUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('data:')) {
+    return SAFE_RASTER_DATA_URL_PATTERN.test(trimmed);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns a trimmed, safe image URL bounded by maxLen, or an empty string if disallowed.
+ */
+export function sanitizeImageUrl(rawUrl: unknown, maxLen = 600_000): string {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > maxLen) return '';
+  return isSafeImageUrl(trimmed) ? trimmed : '';
+}
+
+const ALLOWED_COVER_ELEMENT_KINDS = new Set(['text', 'photo', 'sticker', 'backdrop']);
+const ALLOWED_COVER_STICKER_IDS = new Set([
+  'wax-seal',
+  'botanical-sprig',
+  'celestial-moon',
+  'vintage-postmark',
+  'ex-libris',
+  'brass-compass',
+]);
+const ALLOWED_COVER_BLEND_MODES = new Set(['normal', 'multiply', 'soft-light']);
+
+function clampNum(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+/**
+ * Sanitizes notebook cover_elements JSONB array while preserving backward compatibility
+ * for existing text/photo/sticker elements and supporting full-bleed backdrop covers.
+ */
+export function sanitizeCoverElements(rawElements: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(rawElements)) return [];
+  const result: Array<Record<string, unknown>> = [];
+  for (const item of rawElements.slice(0, 30)) {
+    if (!item || typeof item !== 'object') continue;
+    const el = item as Record<string, unknown>;
+    const kind = typeof el.kind === 'string' && ALLOWED_COVER_ELEMENT_KINDS.has(el.kind) ? el.kind : '';
+    if (!kind) continue;
+
+    const clean: Record<string, unknown> = {
+      id: String(el.id || `el-${result.length}`).slice(0, 96),
+      kind,
+      x: Number(clampNum(el.x, 0, 100, 50).toFixed(2)),
+      y: Number(clampNum(el.y, 0, 100, 50).toFixed(2)),
+      width: Number(clampNum(el.width, 10, 100, kind === 'backdrop' ? 100 : 48).toFixed(2)),
+      rotation: Number(clampNum(el.rotation, -45, 45, 0).toFixed(1)),
+    };
+
+    if (typeof el.text === 'string') {
+      clean.text = el.text.slice(0, 200);
+    }
+    if (typeof el.fontFamily === 'string') {
+      clean.fontFamily = el.fontFamily.replace(/[<>\\{}();]/g, '').slice(0, 64);
+    }
+    if (el.fontSize !== undefined) {
+      clean.fontSize = clampNum(el.fontSize, 8, 64, 16);
+    }
+    if (typeof el.color === 'string') {
+      clean.color = el.color.replace(/[<>\\{}();]/g, '').slice(0, 32);
+    }
+    if (el.dataUrl !== undefined) {
+      const safeUrl = sanitizeImageUrl(el.dataUrl, kind === 'backdrop' ? 800_000 : 600_000);
+      if (safeUrl) {
+        clean.dataUrl = safeUrl;
+      } else if (kind === 'photo' || kind === 'backdrop') {
+        continue;
+      }
+    }
+    if (typeof el.stickerId === 'string' && ALLOWED_COVER_STICKER_IDS.has(el.stickerId)) {
+      clean.stickerId = el.stickerId;
+    }
+
+    if (kind === 'backdrop') {
+      clean.objectFit = el.objectFit === 'contain' ? 'contain' : 'cover';
+      clean.positionX = Number(clampNum(el.positionX, 0, 100, 50).toFixed(1));
+      clean.positionY = Number(clampNum(el.positionY, 0, 100, 50).toFixed(1));
+      clean.scale = Number(clampNum(el.scale, 1, 2.5, 1).toFixed(2));
+      clean.opacity = Number(clampNum(el.opacity, 0.2, 1, 1).toFixed(2));
+      if (typeof el.blendMode === 'string' && ALLOWED_COVER_BLEND_MODES.has(el.blendMode)) {
+        clean.blendMode = el.blendMode;
+      } else {
+        clean.blendMode = 'normal';
+      }
+      if (typeof el.prompt === 'string') {
+        clean.prompt = el.prompt.slice(0, 280);
+      }
+    }
+
+    result.push(clean);
+  }
+  return result;
+}
+
+/**
+ * Checks whether an HTTP Origin header matches the expected Host header for CSRF protection.
+ * Allows requests with no Origin header (e.g. server-to-server or same-origin non-fetch).
+ */
+export function isSameOriginRequest(originHeader: string | undefined, hostHeader: string | undefined): boolean {
+  if (!originHeader || !originHeader.trim()) return true;
+  if (!hostHeader || !hostHeader.trim()) return false;
+  try {
+    const originUrl = new URL(originHeader.trim());
+    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+      return false;
+    }
+    const cleanHost = hostHeader.split(',')[0].trim().toLowerCase();
+    return originUrl.host.toLowerCase() === cleanHost;
+  } catch {
+    return false;
+  }
+}

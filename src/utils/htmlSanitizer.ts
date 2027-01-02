@@ -280,3 +280,26 @@ export function sanitizeRichTextHtml(dirtyHtml: string): string {
   }
   return sanitizeWithFallbackParser(dirtyHtml);
 }
+
+const SAFE_RASTER_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/=\s]+$/i;
+
+/**
+ * Validates and normalizes image URLs before rendering in <img> or CSS background-image.
+ * Permits only https:, http:, or base64 raster data URIs (blocks javascript:, vbscript:, data:text/html, data:image/svg+xml).
+ */
+export function sanitizeImageUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:')) {
+    return SAFE_RASTER_DATA_IMAGE_RE.test(trimmed) ? trimmed : '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? trimmed : '';
+  } catch {
+    return '';
+  }
+}
+

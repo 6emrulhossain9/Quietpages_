@@ -1298,4 +1298,103 @@ test('computeFloat32Rms, downsampleFloat32ToInt16Pcm, and int16PcmToBase64 prepa
   assert.equal(decodedBytes.readInt16LE(4), 0);
 });
 
+test('cover backdrop helpers manage full-bleed covers cleanly without disturbing stickers or loan hashes', async () => {
+  const logic = await import('./journalLogic');
+  const sanitizer = await import('./htmlSanitizer');
 
+  assert.equal(sanitizer.sanitizeImageUrl('data:image/jpeg;base64,/9j/4AAQ=='), 'data:image/jpeg;base64,/9j/4AAQ==');
+  assert.equal(sanitizer.sanitizeImageUrl('javascript:alert(1)'), '');
+  assert.equal(sanitizer.sanitizeImageUrl('data:image/svg+xml;base64,PHN2Zz4='), '');
+
+  const baseElements: CoverElement[] = [
+    {
+      id: 'txt-1',
+      kind: 'text',
+      x: 50,
+      y: 80,
+      width: 60,
+      rotation: 0,
+      text: 'Travel 2026',
+    },
+  ];
+  const withBackdrop = logic.upsertCoverBackdrop(baseElements, {
+    dataUrl: `data:image/jpeg;base64,${'A'.repeat(16000)}`,
+    objectFit: 'cover',
+    positionX: 120,
+    positionY: -5,
+    scale: 3,
+    opacity: 0.1,
+    blendMode: 'multiply',
+    prompt: 'Pressed olive leaves',
+  });
+  assert.equal(withBackdrop.length, 2);
+  const backdrop = logic.getCoverBackdrop(withBackdrop);
+  assert.ok(backdrop);
+  assert.equal(backdrop.id, logic.COVER_BACKDROP_ID);
+  assert.equal(backdrop.positionX, 100);
+  assert.equal(backdrop.positionY, 0);
+  assert.equal(backdrop.scale, 2.5);
+  assert.equal(backdrop.opacity, 0.2);
+  assert.equal(backdrop.blendMode, 'multiply');
+
+  // Updating replaces existing backdrop instead of duplicating
+  const updated = logic.upsertCoverBackdrop(withBackdrop, {
+    dataUrl: backdrop.dataUrl || '',
+    objectFit: 'contain',
+    scale: 1.2,
+  });
+  assert.equal(updated.length, 2);
+  assert.equal(logic.getCoverBackdrop(updated)?.objectFit, 'contain');
+  assert.equal(logic.getCoverBackdrop(updated)?.scale, 1.2);
+
+  // Removing backdrop preserves floating text/sticker elements
+  const removed = logic.removeCoverBackdrop(updated);
+  assert.equal(removed.length, 1);
+  assert.equal(removed[0].id, 'txt-1');
+  assert.equal(logic.getCoverBackdrop(removed), null);
+
+  // Oversized backdrops are stripped from URL-hash loan payloads
+  const encoded = logic.encodeLoanSharePayload({
+    loan: {
+      id: 'loan-9',
+      notebookId: 'nb-1',
+      notebookTitle: 'Cover Test',
+      recipientName: 'Sam',
+      allowExportPdf: false,
+      createdAt: 1000,
+      expiresAt: 2000,
+      revoked: false,
+    },
+    notebook: {
+      id: 'nb-1',
+      ownerId: 'u-1',
+      title: 'Cover Test',
+      description: '',
+      notebookType: 'free',
+      journalYear: 2026,
+      coverColor: '#EFE6D8',
+      coverMaterial: 'linen',
+      coverAccent: 'none',
+      bindingStyle: 'spiral',
+      defaultPaperStyle: 'ruled',
+      defaultPageColor: '#FAF6F0',
+      defaultFontFamily: 'Caveat',
+      coverElements: withBackdrop,
+      pageCount: 1,
+      lastOpenedPage: 1,
+      lastViewedDate: '',
+      archived: false,
+      deskPositionX: 0,
+      deskPositionZ: 0,
+      deskRotationY: 0,
+      bookmarkIds: [],
+      createdAt: '',
+      updatedAt: '',
+    },
+    pages: [],
+  });
+  const decoded = logic.decodeLoanSharePayload(encoded);
+  assert.ok(decoded);
+  assert.equal(decoded.notebook.coverElements?.length, 1);
+  assert.equal(decoded.notebook.coverElements?.[0].id, 'txt-1');
+});

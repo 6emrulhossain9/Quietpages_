@@ -316,6 +316,9 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
   const liveServerTranscriptRef = useRef<string>('');
   const liveWsRef = useRef<WebSocket | null>(null);
   const liveWsReadyRef = useRef<boolean>(false);
+  const liveWsConnectingRef = useRef<boolean>(false);
+  const liveWsFailedRef = useRef<boolean>(false);
+  const pcmPreRollRef = useRef<string[]>([]);
   const liveWsHasSpeechRef = useRef<boolean>(false);
   const liveWsFinalTextRef = useRef<string>('');
   const liveWsInterimTextRef = useRef<string>('');
@@ -1603,6 +1606,9 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
     }
     liveChunkInFlightRef.current = false;
     liveWsReadyRef.current = false;
+    liveWsConnectingRef.current = false;
+    liveWsFailedRef.current = false;
+    pcmPreRollRef.current = [];
     if (pcmProcessorRef.current) {
       try {
         pcmProcessorRef.current.onaudioprocess = null;
@@ -1621,10 +1627,12 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
       pcmSinkGainRef.current = null;
     }
     if (pcmAudioCtxRef.current) {
-      try {
-        void pcmAudioCtxRef.current.close();
-      } catch {
-        // ignore close errors
+      if (pcmAudioCtxRef.current !== audioCtxRef.current) {
+        try {
+          void pcmAudioCtxRef.current.close();
+        } catch {
+          // ignore close errors
+        }
       }
       pcmAudioCtxRef.current = null;
     }
@@ -1843,8 +1851,10 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
               voiceInterimTextRef.current,
             );
             voiceInterimTextRef.current = '';
-            spokenDraftRef.current = voiceFinalTextRef.current.trim();
-            updateLiveVoiceAnchorText(voiceFinalTextRef.current, '');
+            if (!liveWsHasSpeechRef.current) {
+              spokenDraftRef.current = voiceFinalTextRef.current.trim();
+              updateLiveVoiceAnchorText(voiceFinalTextRef.current, '');
+            }
           }
           if (
             voiceActiveIntentRef.current &&
@@ -1938,6 +1948,9 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
       if (typeof WebSocket !== 'undefined' && typeof window !== 'undefined') {
         try {
           const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+          liveWsConnectingRef.current = true;
+          liveWsFailedRef.current = false;
+          pcmPreRollRef.current = [];
           const ws = new WebSocket(`${wsProto}//${window.location.host}/ws/voice-transcribe`);
           liveWsRef.current = ws;
 
@@ -1949,11 +1962,14 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
                 text?: string;
               };
               if (payload.type === 'ready') {
+                liveWsConnectingRef.current = false;
                 liveWsReadyRef.current = true;
                 return;
               }
               if (payload.type === 'unavailable') {
+                liveWsConnectingRef.current = false;
                 liveWsReadyRef.current = false;
+                liveWsFailedRef.current = true;
                 return;
               }
               if (payload.type === 'interim' && payload.text) {
@@ -1989,28 +2005,34 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
           };
 
           ws.onerror = () => {
+            liveWsConnectingRef.current = false;
             liveWsReadyRef.current = false;
+            liveWsFailedRef.current = true;
           };
 
           ws.onclose = () => {
+            liveWsConnectingRef.current = false;
             liveWsReadyRef.current = false;
+            if (!liveWsHasSpeechRef.current) {
+              liveWsFailedRef.current = true;
+            }
             if (liveWsRef.current === ws) {
               liveWsRef.current = null;
             }
           };
 
-          // Stream 16kHz 16-bit PCM chunks gated by real-time RMS VAD + 600ms tail hang-time
+          // Reuse the analyser AudioContext so only one hardware audio graph runs per session
           const AudioCtxCtor =
             window.AudioContext ||
             (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-          if (AudioCtxCtor) {
-            const pcmCtx = new AudioCtxCtor();
-            if (pcmCtx.state === 'suspended') {
-              void pcmCtx.resume().catch(() => {});
+          const sharedCtx = audioCtxRef.current || (AudioCtxCtor ? new AudioCtxCtor() : null);
+          if (sharedCtx) {
+            if (sharedCtx.state === 'suspended') {
+              void sharedCtx.resume().catch(() => {});
             }
-            const pcmSource = pcmCtx.createMediaStreamSource(acquiredStream);
-            const processor = pcmCtx.createScriptProcessor(2048, 1, 1);
-            const silentSink = pcmCtx.createGain();
+            const pcmSource = sharedCtx.createMediaStreamSource(acquiredStream);
+            const processor = sharedCtx.createScriptProcessor(2048, 1, 1);
+            const silentSink = sharedCtx.createGain();
             silentSink.gain.value = 0;
 
             processor.onaudioprocess = (ev) => {
@@ -2021,21 +2043,37 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
               const inputData = ev.inputBuffer.getChannelData(0);
               const rms = computeFloat32Rms(inputData);
               const nowMs = Date.now();
-              const vadThreshold = Math.max(0.018, noiseFloorRef.current * 2.1);
+              const vadThreshold = Math.max(0.01, noiseFloorRef.current * 1.65);
 
-              if (rms >= vadThreshold) {
-                lastVoiceEnergyAtRef.current = nowMs;
-              }
-              // Only send audio when real voice energy is present (or within 650ms tail to avoid clipping word endings)
-              const withinSpeechWindow =
-                lastVoiceEnergyAtRef.current > 0 && nowMs - lastVoiceEnergyAtRef.current < 650;
-              if (!withinSpeechWindow) return;
-
-              const pcm16 = downsampleFloat32ToInt16Pcm(inputData, pcmCtx.sampleRate, 16000);
+              const pcm16 = downsampleFloat32ToInt16Pcm(inputData, sharedCtx.sampleRate, 16000);
               if (pcm16.length === 0) return;
               const b64 = int16PcmToBase64(pcm16);
               if (!b64) return;
+
+              const wasInSpeech =
+                lastVoiceEnergyAtRef.current > 0 && nowMs - lastVoiceEnergyAtRef.current < 950;
+              if (rms >= vadThreshold) {
+                lastVoiceEnergyAtRef.current = nowMs;
+              }
+              const withinSpeechWindow =
+                lastVoiceEnergyAtRef.current > 0 && nowMs - lastVoiceEnergyAtRef.current < 950;
+
+              if (!withinSpeechWindow) {
+                // Keep a short 3-frame (~128ms) pre-roll ring buffer so onset consonants never clip
+                const ring = pcmPreRollRef.current;
+                ring.push(b64);
+                if (ring.length > 3) ring.shift();
+                return;
+              }
+
               try {
+                // Flush pre-roll frames when transitioning from silence into speech
+                if (!wasInSpeech && pcmPreRollRef.current.length > 0) {
+                  for (const preFrame of pcmPreRollRef.current) {
+                    activeSocket.send(JSON.stringify({ type: 'audio', data: preFrame }));
+                  }
+                  pcmPreRollRef.current = [];
+                }
                 activeSocket.send(JSON.stringify({ type: 'audio', data: b64 }));
               } catch {
                 // ignore transient send errors
@@ -2044,13 +2082,16 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
 
             pcmSource.connect(processor);
             processor.connect(silentSink);
-            silentSink.connect(pcmCtx.destination);
-            pcmAudioCtxRef.current = pcmCtx;
+            silentSink.connect(sharedCtx.destination);
+            audioCtxRef.current = sharedCtx;
+            pcmAudioCtxRef.current = sharedCtx;
             pcmProcessorRef.current = processor;
             pcmSinkGainRef.current = silentSink;
           }
         } catch {
+          liveWsConnectingRef.current = false;
           liveWsReadyRef.current = false;
+          liveWsFailedRef.current = true;
         }
       }
 
@@ -2080,19 +2121,25 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
         recorder.start(200);
         mediaRecorderRef.current = recorder;
 
-        // Fast HTTP live fallback (1.1s cadence) ONLY if both WebSocket live stream and browser SpeechRec are silent
+        // HTTP live fallback (2.0s cadence) ONLY when WebSocket failed/unavailable and browser SpeechRec is silent
         liveChunkIntervalRef.current = window.setInterval(async () => {
           if (!voiceActiveIntentRef.current || voiceStoppingRef.current || liveChunkInFlightRef.current) {
             return;
           }
-          if (liveWsReadyRef.current || liveWsHasSpeechRef.current) return;
+          if (
+            liveWsReadyRef.current ||
+            liveWsHasSpeechRef.current ||
+            (liveWsConnectingRef.current && !liveWsFailedRef.current)
+          ) {
+            return;
+          }
           const now = Date.now();
           const hasRecentBrowserSpeech =
-            lastSpeechRecResultAtRef.current > 0 && now - lastSpeechRecResultAtRef.current < 2400;
+            lastSpeechRecResultAtRef.current > 0 && now - lastSpeechRecResultAtRef.current < 2600;
           if (hasRecentBrowserSpeech) return;
 
           const newSpeechFrames = speechFramesRef.current - speechFramesAtLastLiveChunkRef.current;
-          const hasAnalyserSpeech = newSpeechFrames >= 3 && peakRmsRef.current >= 0.014;
+          const hasAnalyserSpeech = newSpeechFrames >= 3 && peakRmsRef.current >= 0.012;
           if ((!hasAnalyserActiveRef.current || !hasAnalyserSpeech) && hasAnalyserActiveRef.current) {
             return;
           }
@@ -2101,7 +2148,7 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
           }
 
           const snapshotBlob = new Blob(audioChunksRef.current, { type: activeRecorderMime });
-          if (snapshotBlob.size < 1800) return;
+          if (snapshotBlob.size < 1800 || snapshotBlob.size > 4 * 1024 * 1024) return;
 
           speechFramesAtLastLiveChunkRef.current = speechFramesRef.current;
           liveChunkInFlightRef.current = true;
@@ -2143,8 +2190,12 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
             if (!liveText) return;
 
             const browserJustSpoke =
-              lastSpeechRecResultAtRef.current > 0 && Date.now() - lastSpeechRecResultAtRef.current < 1400;
-            if (!browserJustSpoke && !liveWsHasSpeechRef.current) {
+              lastSpeechRecResultAtRef.current > 0 && Date.now() - lastSpeechRecResultAtRef.current < 1600;
+            if (
+              !browserJustSpoke &&
+              !liveWsHasSpeechRef.current &&
+              liveText.length >= liveServerTranscriptRef.current.length * 0.7
+            ) {
               liveServerTranscriptRef.current = liveText;
               spokenDraftRef.current = liveText;
               updateLiveVoiceAnchorText(liveText, '');
@@ -2157,7 +2208,7 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
               liveChunkAbortRef.current = null;
             }
           }
-        }, 1100);
+        }, 2000);
       } catch {
         // Keep WebSocket Live + SpeechRecognition + live analyser running if MediaRecorder is unavailable
       }
@@ -2417,11 +2468,11 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
       );
       let serverTranscribeError: string | null = null;
 
-      // Instant commit when Gemini Live already streamed accurate real-time text!
-      // Only make a fast single HTTP pass if we have no Gemini Live text yet (raw browser draft or audio-only fallback).
-      if (!hasFastLiveTranscript && (canSendAudioToStt || rawInput)) {
+      // Commit instantly (0ms perceived lag) whenever live Gemini OR browser SpeechRecognition
+      // already captured a transcript. Only hit /api/journal/transcribe for audio-only fallback.
+      if (!rawInput && canSendAudioToStt) {
         const abortCtrl = new AbortController();
-        const fetchTimer = window.setTimeout(() => abortCtrl.abort(), rawInput ? 4500 : 18000);
+        const fetchTimer = window.setTimeout(() => abortCtrl.abort(), 18000);
         try {
           const resp = await fetch('/api/journal/transcribe', {
             method: 'POST',

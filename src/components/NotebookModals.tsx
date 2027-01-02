@@ -53,11 +53,15 @@ import {
   calculateNotebookWordCount,
   computeWriterSocialStats,
   formatLoanRemainingTime,
+  getCoverBackdrop,
   getThemePalette,
   isLoanActive,
+  removeCoverBackdrop,
   TABLE_OPTIONS,
   THEME_OPTIONS,
+  upsertCoverBackdrop,
 } from '../utils/journalLogic';
+import { sanitizeImageUrl } from '../utils/htmlSanitizer';
 import { compressUploadedImageToDataUrl } from '../utils/samplePhotos';
 import {
   checkFirebaseEmailLinkVerified,
@@ -223,10 +227,44 @@ export function NotebookCoverPreviewCard({
         boxShadow: 'var(--shadow-book)',
       }}
     >
+      {/* Seamless Full-Bleed Cover Artwork (beneath material sheen, crease, binding & bookplate) */}
+      {(() => {
+        const backdrop = getCoverBackdrop(coverElements);
+        const safeBackdropUrl = backdrop ? sanitizeImageUrl(backdrop.dataUrl) : '';
+        if (!backdrop || !safeBackdropUrl) return null;
+        return (
+          <img
+            src={safeBackdropUrl}
+            alt="Notebook cover artwork"
+            draggable={false}
+            className="absolute inset-0 w-full h-full pointer-events-none select-none z-0"
+            style={{
+              objectFit: backdrop.objectFit === 'contain' ? 'contain' : 'cover',
+              objectPosition: `${backdrop.positionX ?? 50}% ${backdrop.positionY ?? 50}%`,
+              opacity: backdrop.opacity ?? 1,
+              mixBlendMode: backdrop.blendMode || 'normal',
+              transform:
+                backdrop.scale && backdrop.scale > 1 ? `scale(${backdrop.scale})` : undefined,
+              transformOrigin: `${backdrop.positionX ?? 50}% ${backdrop.positionY ?? 50}%`,
+            }}
+          />
+        );
+      })()}
+
+      {/* Ambient Studio Light Sheen for seamless depth over colors and artwork */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 pointer-events-none z-5"
+        style={{
+          background:
+            'linear-gradient(132deg, rgba(255,252,246,0.14) 0%, rgba(255,252,246,0.03) 42%, rgba(20,14,10,0.14) 100%)',
+        }}
+      />
+
       {/* Material Texture Overlay */}
       {coverMaterial === 'linen' && (
         <div
-          className="absolute inset-0 opacity-20 pointer-events-none"
+          className="absolute inset-0 opacity-20 pointer-events-none z-5"
           style={{
             backgroundImage:
               'repeating-linear-gradient(0deg, rgba(255,255,255,0.22) 0px, transparent 1px, transparent 3px), repeating-linear-gradient(90deg, rgba(0,0,0,0.08) 0px, transparent 1px, transparent 3px)',
@@ -314,8 +352,9 @@ export function NotebookCoverPreviewCard({
       )}
 
       {/* Attached Cover Photos & Texts */}
-      {coverElements.map((el) => {
+      {coverElements.filter((el) => el.kind !== 'backdrop').map((el) => {
         const isSelected = interactive && selectedElementId === el.id;
+        const safePhotoUrl = el.kind === 'photo' ? sanitizeImageUrl(el.dataUrl) : '';
         return (
           <div
             key={el.id}
@@ -367,10 +406,10 @@ export function NotebookCoverPreviewCard({
               </button>
             )}
 
-            {el.kind === 'photo' && el.dataUrl && (
+            {el.kind === 'photo' && safePhotoUrl && (
               <div className="p-1.5 bg-[#FAF7F2] rounded-[4px] shadow-md border border-[#524035]/20">
                 <img
-                  src={el.dataUrl}
+                  src={safePhotoUrl}
                   alt="Cover attachment"
                   draggable={false}
                   className="w-full h-auto block rounded-[2px] object-cover pointer-events-none"
@@ -704,7 +743,7 @@ function TitleBoxStyleControls({
 }
 
 /**
- * Shared Cover Elements Attachment & Inspector Bar used in both
+ * Shared Cover Artwork (Full-Bleed Image Upload) & Attachments Inspector Bar used in both
  * CreateNotebookModal and NotebookSettingsModal (Notebook Studio).
  */
 function CoverCustomizationControls({
@@ -713,6 +752,9 @@ function CoverCustomizationControls({
   coverElements,
   selectedElementId,
   onSelectElement,
+  onSetBackdrop,
+  onUpdateBackdrop,
+  onRemoveBackdrop,
   onAddPhotoElement,
   onAddTextElement,
   onUpdateElement,
@@ -720,69 +762,259 @@ function CoverCustomizationControls({
 }: {
   pal: ReturnType<typeof getThemePalette>;
   defaultFontFamily: string;
+  notebookTitle?: string;
   coverElements: CoverElement[];
   selectedElementId: string | null;
   onSelectElement: (id: string | null) => void;
+  onSetBackdrop?: (backdrop: Partial<CoverElement> & { dataUrl: string }) => void;
+  onUpdateBackdrop?: (patch: Partial<CoverElement>) => void;
+  onRemoveBackdrop?: () => void;
   onAddPhotoElement: (file: File) => void;
   onAddTextElement: () => void;
   onUpdateElement: (id: string, patch: Partial<CoverElement>) => void;
   onRemoveElement: (id: string) => void;
 }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const selectedEl = coverElements.find((e) => e.id === selectedElementId) || null;
+  const backdropInputRef = useRef<HTMLInputElement | null>(null);
+  const [coverError, setCoverError] = useState<string | null>(null);
+
+  const backdropEl = getCoverBackdrop(coverElements);
+  const floatingElements = coverElements.filter((e) => e.kind !== 'backdrop');
+  const selectedEl = floatingElements.find((e) => e.id === selectedElementId) || null;
+
+  const handleBackdropUpload = async (file: File) => {
+    if (!onSetBackdrop) return;
+    setCoverError(null);
+    try {
+      const { dataUrl } = await compressUploadedImageToDataUrl(file, 960, 0.84);
+      onSetBackdrop({
+        dataUrl,
+        objectFit: 'cover',
+        positionX: 50,
+        positionY: 50,
+        scale: 1,
+        opacity: 1,
+        blendMode: 'normal',
+      });
+    } catch (err) {
+      setCoverError(err instanceof Error ? err.message : 'Could not load cover image.');
+    }
+  };
 
   return (
-    <div className={`p-3.5 rounded-[12px] ${pal.panelBg} border ${pal.borderSubtle} space-y-3`}>
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) {
-            onAddPhotoElement(f);
-            e.target.value = '';
-          }
-        }}
-      />
+    <div className="space-y-3">
+      {/* Seamless Full-Bleed Cover Artwork Controls */}
+      {onSetBackdrop && (
+        <div className={`p-3.5 rounded-[12px] ${pal.panelBg} border ${pal.borderSubtle} space-y-3`}>
+          <input
+            ref={backdropInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) {
+                void handleBackdropUpload(f);
+                e.target.value = '';
+              }
+            }}
+          />
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className={`text-xs font-mono uppercase tracking-wider ${pal.textSecondary}`}>
-          Cover Attachments
-        </span>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="attach-cover-image-btn"
-            onClick={() => fileInputRef.current?.click()}
-            className={`px-3 py-1.5 rounded-[8px] text-xs font-semibold flex items-center gap-1.5 ${pal.primaryBtn} cursor-pointer`}
-          >
-            <ImagePlus className="w-3.5 h-3.5" />
-            <span>Attach Image</span>
-          </button>
-          <button
-            type="button"
-            data-testid="add-cover-text-btn"
-            onClick={onAddTextElement}
-            className={`px-3 py-1.5 rounded-[8px] text-xs font-semibold flex items-center gap-1.5 ${pal.secondaryBtn} cursor-pointer`}
-          >
-            <Type className="w-3.5 h-3.5" />
-            <span>Add Text</span>
-          </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className={`text-xs font-mono uppercase tracking-wider ${pal.textSecondary}`}>
+              Cover Artwork
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="upload-cover-backdrop-btn"
+                onClick={() => backdropInputRef.current?.click()}
+                className={`px-3 py-1.5 rounded-[8px] text-xs font-semibold flex items-center gap-1.5 ${pal.primaryBtn} cursor-pointer`}
+              >
+                <ImagePlus className="w-3.5 h-3.5" />
+                <span>{backdropEl ? 'Replace Cover' : 'Upload Cover'}</span>
+              </button>
+              {backdropEl && onRemoveBackdrop && (
+                <button
+                  type="button"
+                  data-testid="remove-cover-backdrop-btn"
+                  onClick={onRemoveBackdrop}
+                  className="px-2.5 py-1.5 rounded-[8px] text-xs font-medium text-[#9C3D35] border border-[#9C3D35]/30 hover:bg-[#9C3D35]/10 cursor-pointer"
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
+
+          {coverError && (
+            <p role="alert" className="text-xs text-[#9C3D35] leading-snug">
+              {coverError}
+            </p>
+          )}
+
+          {backdropEl && onUpdateBackdrop && (
+            <div className={`pt-2.5 border-t ${pal.borderSubtle} space-y-2.5 text-xs`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className={`text-[10px] font-mono uppercase tracking-wider ${pal.textMuted}`}>
+                    Fit
+                  </span>
+                  {(['cover', 'contain'] as const).map((fitMode) => (
+                    <button
+                      key={fitMode}
+                      type="button"
+                      onClick={() => onUpdateBackdrop({ objectFit: fitMode })}
+                      className={`px-2 py-0.5 rounded-[6px] text-[11px] font-medium border cursor-pointer capitalize ${
+                        (backdropEl.objectFit || 'cover') === fitMode
+                          ? pal.primaryBtn
+                          : `${pal.cardBg} ${pal.border}`
+                      }`}
+                    >
+                      {fitMode === 'cover' ? 'Fill' : 'Contain'}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className={`text-[10px] font-mono uppercase tracking-wider ${pal.textMuted}`}>
+                    Finish
+                  </span>
+                  {(
+                    [
+                      { id: 'normal', label: 'Crisp' },
+                      { id: 'multiply', label: 'Printed' },
+                      { id: 'soft-light', label: 'Tinted' },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => onUpdateBackdrop({ blendMode: mode.id })}
+                      className={`px-2 py-0.5 rounded-[6px] text-[11px] font-medium border cursor-pointer ${
+                        (backdropEl.blendMode || 'normal') === mode.id
+                          ? pal.primaryBtn
+                          : `${pal.cardBg} ${pal.border}`
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <label className="space-y-1">
+                  <span className={`block text-[10px] uppercase tracking-wider ${pal.textMuted}`}>
+                    Focus X
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={Math.round(backdropEl.positionX ?? 50)}
+                    onChange={(e) => onUpdateBackdrop({ positionX: Number(e.target.value) })}
+                    className="w-full accent-[#524035] cursor-pointer"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className={`block text-[10px] uppercase tracking-wider ${pal.textMuted}`}>
+                    Focus Y
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={Math.round(backdropEl.positionY ?? 50)}
+                    onChange={(e) => onUpdateBackdrop({ positionY: Number(e.target.value) })}
+                    className="w-full accent-[#524035] cursor-pointer"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className={`block text-[10px] uppercase tracking-wider ${pal.textMuted}`}>
+                    Zoom
+                  </span>
+                  <input
+                    type="range"
+                    min={100}
+                    max={200}
+                    step={5}
+                    value={Math.round((backdropEl.scale ?? 1) * 100)}
+                    onChange={(e) => onUpdateBackdrop({ scale: Number(e.target.value) / 100 })}
+                    className="w-full accent-[#524035] cursor-pointer"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className={`block text-[10px] uppercase tracking-wider ${pal.textMuted}`}>
+                    Opacity
+                  </span>
+                  <input
+                    type="range"
+                    min={25}
+                    max={100}
+                    step={5}
+                    value={Math.round((backdropEl.opacity ?? 1) * 100)}
+                    onChange={(e) => onUpdateBackdrop({ opacity: Number(e.target.value) / 100 })}
+                    className="w-full accent-[#524035] cursor-pointer"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
-      {coverElements.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 pt-1">
-          {coverElements.map((el, idx) => {
-            const active = el.id === selectedElementId;
-            return (
-              <div
-                key={el.id}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors ${
-                  active ? pal.primaryBtn : `${pal.cardBg} ${pal.border}`
-                }`}
+      {/* Existing Cover Attachments (Floating Polaroids & Custom Text) */}
+      <div className={`p-3.5 rounded-[12px] ${pal.panelBg} border ${pal.borderSubtle} space-y-3`}>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) {
+              onAddPhotoElement(f);
+              e.target.value = '';
+            }
+          }}
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className={`text-xs font-mono uppercase tracking-wider ${pal.textSecondary}`}>
+            Cover Attachments
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="attach-cover-image-btn"
+              onClick={() => fileInputRef.current?.click()}
+              className={`px-3 py-1.5 rounded-[8px] text-xs font-semibold flex items-center gap-1.5 ${pal.secondaryBtn} cursor-pointer`}
+            >
+              <ImagePlus className="w-3.5 h-3.5" />
+              <span>Attach Sticker Photo</span>
+            </button>
+            <button
+              type="button"
+              data-testid="add-cover-text-btn"
+              onClick={onAddTextElement}
+              className={`px-3 py-1.5 rounded-[8px] text-xs font-semibold flex items-center gap-1.5 ${pal.secondaryBtn} cursor-pointer`}
+            >
+              <Type className="w-3.5 h-3.5" />
+              <span>Add Text</span>
+            </button>
+          </div>
+        </div>
+
+        {floatingElements.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            {floatingElements.map((el, idx) => {
+              const active = el.id === selectedElementId;
+              return (
+                <div
+                  key={el.id}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors ${
+                    active ? pal.primaryBtn : `${pal.cardBg} ${pal.border}`
+                  }`}
               >
                 <button
                   type="button"
@@ -885,6 +1117,7 @@ function CoverCustomizationControls({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }
@@ -1227,13 +1460,23 @@ export function CreateNotebookModal({
                 />
               </div>
 
-              {/* Cover Attachments (Attach Images & Text on Cover at Creation Time) */}
+              {/* Cover Artwork & Attachments (Full-Bleed Covers, Images & Text at Creation Time) */}
               <CoverCustomizationControls
                 pal={pal}
                 defaultFontFamily={defaultFontFamily}
+                notebookTitle={title}
                 coverElements={coverElements}
                 selectedElementId={selectedElementId}
                 onSelectElement={setSelectedElementId}
+                onSetBackdrop={(backdrop) => setCoverElements((prev) => upsertCoverBackdrop(prev, backdrop))}
+                onUpdateBackdrop={(patch) =>
+                  setCoverElements((prev) => {
+                    const current = getCoverBackdrop(prev);
+                    if (!current || !current.dataUrl) return prev;
+                    return upsertCoverBackdrop(prev, { ...current, ...patch, dataUrl: current.dataUrl });
+                  })
+                }
+                onRemoveBackdrop={() => setCoverElements((prev) => removeCoverBackdrop(prev))}
                 onAddPhotoElement={handleAddCoverPhoto}
                 onAddTextElement={handleAddCoverText}
                 onUpdateElement={handleUpdateCoverElement}
@@ -1685,13 +1928,23 @@ export function NotebookSettingsModal({
                 </div>
               </div>
 
-              {/* Cover Attachments (Attach Images & Text on Cover) */}
+              {/* Cover Artwork & Attachments (Full-Bleed Covers, Images & Text) */}
               <CoverCustomizationControls
                 pal={pal}
                 defaultFontFamily={defaultFontFamily}
+                notebookTitle={title}
                 coverElements={coverElements}
                 selectedElementId={selectedElementId}
                 onSelectElement={setSelectedElementId}
+                onSetBackdrop={(backdrop) => setCoverElements((prev) => upsertCoverBackdrop(prev, backdrop))}
+                onUpdateBackdrop={(patch) =>
+                  setCoverElements((prev) => {
+                    const current = getCoverBackdrop(prev);
+                    if (!current || !current.dataUrl) return prev;
+                    return upsertCoverBackdrop(prev, { ...current, ...patch, dataUrl: current.dataUrl });
+                  })
+                }
+                onRemoveBackdrop={() => setCoverElements((prev) => removeCoverBackdrop(prev))}
                 onAddPhotoElement={handleAddCoverPhoto}
                 onAddTextElement={handleAddCoverText}
                 onUpdateElement={handleUpdateCoverElement}

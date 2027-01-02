@@ -502,6 +502,67 @@ export function clampCoverElement(el: CoverElement): CoverElement {
   };
 }
 
+export const COVER_BACKDROP_ID = '__cover_backdrop__';
+
+/**
+ * Extracts the seamless full-bleed cover artwork element if present.
+ */
+export function getCoverBackdrop(elements?: CoverElement[]): CoverElement | null {
+  if (!Array.isArray(elements)) return null;
+  const found = elements.find((el) => el && el.kind === 'backdrop' && Boolean(el.dataUrl));
+  return found || null;
+}
+
+/**
+ * Inserts or updates the single full-bleed cover backdrop element while preserving all stickers/text/photos.
+ */
+export function upsertCoverBackdrop(
+  elements: CoverElement[] | undefined,
+  backdrop: Partial<CoverElement> & { dataUrl: string },
+): CoverElement[] {
+  const existing = Array.isArray(elements) ? elements : [];
+  const prev = existing.find((el) => el.kind === 'backdrop');
+  const posX = Math.max(0, Math.min(100, Number.isFinite(backdrop.positionX) ? (backdrop.positionX as number) : (prev?.positionX ?? 50)));
+  const posY = Math.max(0, Math.min(100, Number.isFinite(backdrop.positionY) ? (backdrop.positionY as number) : (prev?.positionY ?? 50)));
+  const scale = Math.max(1, Math.min(2.5, Number.isFinite(backdrop.scale) ? (backdrop.scale as number) : (prev?.scale ?? 1)));
+  const opacity = Math.max(0.2, Math.min(1, Number.isFinite(backdrop.opacity) ? (backdrop.opacity as number) : (prev?.opacity ?? 1)));
+  const objectFit: 'cover' | 'contain' =
+    backdrop.objectFit === 'contain' || (!backdrop.objectFit && prev?.objectFit === 'contain')
+      ? 'contain'
+      : 'cover';
+  const blendMode: 'normal' | 'multiply' | 'soft-light' =
+    backdrop.blendMode === 'multiply' || backdrop.blendMode === 'soft-light'
+      ? backdrop.blendMode
+      : (prev?.blendMode ?? 'normal');
+
+  const nextBackdrop: CoverElement = {
+    id: COVER_BACKDROP_ID,
+    kind: 'backdrop',
+    x: 50,
+    y: 50,
+    width: 100,
+    rotation: 0,
+    dataUrl: backdrop.dataUrl,
+    objectFit,
+    positionX: Number(posX.toFixed(1)),
+    positionY: Number(posY.toFixed(1)),
+    scale: Number(scale.toFixed(2)),
+    opacity: Number(opacity.toFixed(2)),
+    blendMode,
+    ...(backdrop.prompt ? { prompt: backdrop.prompt.slice(0, 280) } : prev?.prompt ? { prompt: prev.prompt } : {}),
+  };
+
+  return [nextBackdrop, ...existing.filter((el) => el.kind !== 'backdrop')];
+}
+
+/**
+ * Removes the full-bleed cover backdrop element while preserving all other cover customizations.
+ */
+export function removeCoverBackdrop(elements: CoverElement[] | undefined): CoverElement[] {
+  if (!Array.isArray(elements)) return [];
+  return elements.filter((el) => el.kind !== 'backdrop');
+}
+
 /**
  * Evaluates whether a NotebookLoan is currently active (not revoked and not expired).
  */
@@ -1315,7 +1376,7 @@ export function encodeLoanSharePayload(payload: {
     const compactNotebook: Notebook = {
       ...payload.notebook,
       coverElements: (payload.notebook.coverElements || []).filter(
-        (el) => el.kind !== 'photo' || (el.dataUrl?.length || 0) < 12000,
+        (el) => (el.kind !== 'photo' && el.kind !== 'backdrop') || (el.dataUrl?.length || 0) < 12000,
       ),
     };
     const jsonStr = JSON.stringify({

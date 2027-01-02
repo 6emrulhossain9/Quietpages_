@@ -18,9 +18,11 @@ import type {
 } from '../types/journal';
 import {
   getBookshelfThemeStyles,
+  getCoverBackdrop,
   getTableSurfaceStyle,
   getThemePalette,
 } from '../utils/journalLogic';
+import { sanitizeImageUrl } from '../utils/htmlSanitizer';
 
 interface StudySanctuary2DProps {
   viewMode: StudyViewMode;
@@ -112,6 +114,9 @@ const PhysicalNotebookCover: React.FC<PhysicalNotebookCoverProps> = ({
   const isTopBound = nb.bindingStyle === 'top-bound';
   const coverRadiusClass = isTopBound ? 'rounded-b-xl rounded-t-xs' : 'rounded-r-xl rounded-l-xs';
   const stackRadiusClass = isTopBound ? 'rounded-b-xl rounded-t-sm' : 'rounded-r-xl rounded-l-sm';
+  const coverBackdrop = getCoverBackdrop(nb.coverElements);
+  const safeBackdropUrl = coverBackdrop ? sanitizeImageUrl(coverBackdrop.dataUrl) : '';
+  const floatingCoverElements = (nb.coverElements || []).filter((el) => el.kind !== 'backdrop');
 
   return (
     <div
@@ -177,6 +182,28 @@ const PhysicalNotebookCover: React.FC<PhysicalNotebookCoverProps> = ({
             'inset 0 1px 0 rgba(255, 250, 242, 0.26), inset 0 -2px 5px rgba(20, 14, 10, 0.2), inset -2px 0 4px rgba(20, 14, 10, 0.12)',
         }}
       >
+        {/* Seamless Full-Bleed Cover Artwork (beneath sheen, grain, crease, binding & bookplate) */}
+        {coverBackdrop && safeBackdropUrl && (
+          <img
+            src={safeBackdropUrl}
+            alt=""
+            draggable={false}
+            aria-hidden="true"
+            className="absolute inset-0 w-full h-full pointer-events-none z-0 select-none"
+            style={{
+              objectFit: coverBackdrop.objectFit === 'contain' ? 'contain' : 'cover',
+              objectPosition: `${coverBackdrop.positionX ?? 50}% ${coverBackdrop.positionY ?? 50}%`,
+              opacity: coverBackdrop.opacity ?? 1,
+              mixBlendMode: coverBackdrop.blendMode || 'normal',
+              transform:
+                coverBackdrop.scale && coverBackdrop.scale > 1
+                  ? `scale(${coverBackdrop.scale})`
+                  : undefined,
+              transformOrigin: `${coverBackdrop.positionX ?? 50}% ${coverBackdrop.positionY ?? 50}%`,
+            }}
+          />
+        )}
+
         {/* Subtle Ambient Studio Light Sheen + Spine Hinge Crease Groove */}
         <div
           aria-hidden="true"
@@ -321,7 +348,9 @@ const PhysicalNotebookCover: React.FC<PhysicalNotebookCoverProps> = ({
         )}
 
         {/* Attached Cover Images & Texts */}
-        {(nb.coverElements || []).map((el) => (
+        {floatingCoverElements.map((el) => {
+          const safePhotoUrl = el.kind === 'photo' ? sanitizeImageUrl(el.dataUrl) : '';
+          return (
           <div
             key={el.id}
             style={{
@@ -332,10 +361,10 @@ const PhysicalNotebookCover: React.FC<PhysicalNotebookCoverProps> = ({
             }}
             className="absolute z-20 pointer-events-none"
           >
-            {el.kind === 'photo' && el.dataUrl && (
+            {el.kind === 'photo' && safePhotoUrl && (
               <div className="p-1.5 bg-[#FAF7F2] rounded-[4px] shadow-md border border-[#524035]/20">
                 <img
-                  src={el.dataUrl}
+                  src={safePhotoUrl}
                   alt=""
                   draggable={false}
                   className="w-full h-auto block rounded-[2px] object-cover"
@@ -355,7 +384,8 @@ const PhysicalNotebookCover: React.FC<PhysicalNotebookCoverProps> = ({
               </div>
             )}
           </div>
-        ))}
+          );
+        })}
 
         {/* Center Paper Bookplate Label */}
         {!nb.hideTitleBox && (

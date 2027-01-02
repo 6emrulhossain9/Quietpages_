@@ -52,7 +52,7 @@ export type StudyViewMode = 'welcome' | 'desk' | 'bookshelf' | 'notebook';
 
 export type SyncStatus = 'saved' | 'saving' | 'offline' | 'error';
 
-export type CoverElementKind = 'text' | 'photo' | 'sticker';
+export type CoverElementKind = 'text' | 'photo' | 'sticker' | 'backdrop';
 
 export type CoverStickerId =
   | 'wax-seal'
@@ -75,6 +75,13 @@ export interface CoverElement {
   color?: string;
   dataUrl?: string;
   stickerId?: CoverStickerId;
+  objectFit?: 'cover' | 'contain';
+  positionX?: number; // focal point X percentage 0..100 (default 50)
+  positionY?: number; // focal point Y percentage 0..100 (default 50)
+  scale?: number; // zoom factor 1..2.5 (default 1)
+  opacity?: number; // opacity 0.2..1 (default 1)
+  blendMode?: 'normal' | 'multiply' | 'soft-light';
+  prompt?: string; // optional prompt metadata for AI-generated covers
 }
 
 export interface NotebookLoan {

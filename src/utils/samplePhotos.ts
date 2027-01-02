@@ -202,6 +202,7 @@ const MAX_UPLOAD_IMAGE_BYTES = 12 * 1024 * 1024; // 12MB
 export function compressUploadedImageToDataUrl(
   file: File,
   maxDimension = 720,
+  quality = 0.82,
 ): Promise<{ dataUrl: string; aspectRatio: number }> {
   return new Promise((resolve, reject) => {
     if (!file || typeof file.size !== 'number') {
@@ -249,7 +250,8 @@ export function compressUploadedImageToDataUrl(
           return;
         }
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const compressed = canvas.toDataURL('image/jpeg', 0.82);
+        const safeQuality = Math.max(0.4, Math.min(0.95, quality));
+        const compressed = canvas.toDataURL('image/jpeg', safeQuality);
         resolve({
           dataUrl: compressed,
           aspectRatio: Number(aspect.toFixed(2)),

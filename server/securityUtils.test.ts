@@ -191,3 +191,70 @@ test('isValidLoanId and sanitizeSharedLoanDeliveryPayload protect loan routing a
   assert.equal('ownerUid' in sanitized.pages[0], false);
 });
 
+test('image URL, notebook ID, cover element, and CSRF origin security helpers block unsafe inputs', async () => {
+  const sec = await import('./securityUtils');
+
+  assert.equal(sec.isValidNotebookId('nb-2026_alpha'), true);
+  assert.equal(sec.isValidNotebookId('../bad'), false);
+  assert.equal(sec.isValidNotebookId('bad id with space'), false);
+  assert.equal(sec.isValidNotebookId(''), false);
+
+  assert.equal(sec.isSafeImageUrl('https://example.com/cover.jpg'), true);
+  assert.equal(sec.isSafeImageUrl('data:image/jpeg;base64,/9j/4AAQSkZJRg=='), true);
+  assert.equal(sec.isSafeImageUrl('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(sec.isSafeImageUrl('javascript:alert(1)'), false);
+  assert.equal(sec.isSafeImageUrl('data:image/svg+xml;base64,PHN2Zz4='), false);
+  assert.equal(sec.isSafeImageUrl('data:text/html;base64,PHNjcmlwdD4='), false);
+  assert.equal(sec.sanitizeImageUrl('javascript:alert(1)'), '');
+
+  const sanitizedCovers = sec.sanitizeCoverElements([
+    {
+      id: '__cover_backdrop__',
+      kind: 'backdrop',
+      dataUrl: 'data:image/jpeg;base64,/9j/4AAQ==',
+      objectFit: 'contain',
+      positionX: 150,
+      positionY: -10,
+      scale: 4,
+      opacity: 0.05,
+      blendMode: 'multiply',
+      prompt: 'Botanical linen',
+    },
+    {
+      id: 'evil-photo',
+      kind: 'photo',
+      dataUrl: 'javascript:alert(1)',
+    },
+    {
+      id: 'evil-svg',
+      kind: 'backdrop',
+      dataUrl: 'data:image/svg+xml;base64,PHN2Zz4=',
+    },
+    {
+      id: 'note-1',
+      kind: 'text',
+      text: 'Summer Notes',
+      x: 50,
+      y: 70,
+      width: 60,
+      rotation: 99,
+      fontFamily: 'Caveat;url(x)',
+    },
+  ]);
+
+  assert.equal(sanitizedCovers.length, 2);
+  assert.equal(sanitizedCovers[0].kind, 'backdrop');
+  assert.equal(sanitizedCovers[0].positionX, 100);
+  assert.equal(sanitizedCovers[0].positionY, 0);
+  assert.equal(sanitizedCovers[0].scale, 2.5);
+  assert.equal(sanitizedCovers[0].opacity, 0.2);
+  assert.equal(sanitizedCovers[0].blendMode, 'multiply');
+  assert.equal(sanitizedCovers[1].kind, 'text');
+  assert.equal(sanitizedCovers[1].rotation, 45);
+  assert.equal(String(sanitizedCovers[1].fontFamily).includes(';'), false);
+
+  assert.equal(sec.isSameOriginRequest(undefined, 'localhost:3000'), true);
+  assert.equal(sec.isSameOriginRequest('http://localhost:3000', 'localhost:3000'), true);
+  assert.equal(sec.isSameOriginRequest('https://evil.example', 'localhost:3000'), false);
+  assert.equal(sec.isSameOriginRequest('https://app.example.com', 'app.example.com'), true);
+});

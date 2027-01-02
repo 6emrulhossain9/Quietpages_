@@ -20,8 +20,12 @@ import {
   getOrCreateSessionSecret,
   hashPasswordScrypt,
   isPrivateOrBlockedIp,
+  isSameOriginRequest,
   isValidLoanId,
+  isValidNotebookId,
   parseCookieHeader,
+  sanitizeCoverElements,
+  sanitizeImageUrl,
   sanitizeSharedLoanDeliveryPayload,
   verifyPasswordHash,
   verifySignedSessionToken,
@@ -467,7 +471,7 @@ function mapProfileApiToRow(profile: Record<string, unknown>, uid: string): Reco
   return {
     uid,
     display_name: String(profile.displayName || 'Study Writer').slice(0, 120),
-    avatar_url: String(profile.avatarUrl || '').slice(0, 400000),
+    avatar_url: sanitizeImageUrl(profile.avatarUrl, 400_000),
     bio: String(profile.bio || '').slice(0, 400),
     table_style: ['oak', 'walnut', 'modern', 'mahogany', 'banker-felt', 'carrara-marble'].includes(
       String(profile.tableStyle),
@@ -565,7 +569,7 @@ function mapNotebookApiToRow(nb: Record<string, unknown>, ownerId: string): Reco
       : 'ruled',
     default_page_color: String(nb.defaultPageColor || '#FAF6F0').slice(0, 32),
     default_font_family: String(nb.defaultFontFamily || 'Caveat').slice(0, 64),
-    cover_elements: Array.isArray(nb.coverElements) ? nb.coverElements.slice(0, 30) : [],
+    cover_elements: sanitizeCoverElements(nb.coverElements),
     title_offset_x: Math.max(0, Math.min(100, Number(nb.titleOffsetX ?? 50))),
     title_offset_y: Math.max(0, Math.min(100, Number(nb.titleOffsetY ?? 36))),
     title_bg_color: String(nb.titleBgColor || '').slice(0, 32),
@@ -583,7 +587,7 @@ function mapNotebookApiToRow(nb: Record<string, unknown>, ownerId: string): Reco
     likes_count: Math.max(0, Math.round(Number(nb.likesCount) || 0)),
     liked_by: Array.isArray(nb.likedBy) ? nb.likedBy.slice(0, 500) : [],
     author_name: String(nb.authorName || '').slice(0, 120),
-    author_avatar_url: String(nb.authorAvatarUrl || '').slice(0, 400000),
+    author_avatar_url: sanitizeImageUrl(nb.authorAvatarUrl, 400_000),
     author_bio: String(nb.authorBio || '').slice(0, 400),
   };
 }
@@ -734,9 +738,32 @@ export function createApiApp(): express.Express {
   });
   app.use(express.json({ limit: '15mb' }));
 
+  // Reject cross-origin state-changing requests authenticated solely via session cookie.
+  app.use((req, res, next) => {
+    const method = req.method.toUpperCase();
+    if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+      const authHeader = req.headers.authorization;
+      const hasBearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ');
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      if (!hasBearer && origin) {
+        const forwardedHost =
+          typeof req.headers['x-forwarded-host'] === 'string'
+            ? req.headers['x-forwarded-host']
+            : undefined;
+        const host = forwardedHost || req.headers.host;
+        if (!isSameOriginRequest(origin, host)) {
+          res.status(403).json({ error: 'Cross-origin request blocked.' });
+          return;
+        }
+      }
+    }
+    next();
+  });
+
   const authRateLimiter = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 25 });
   const proxyRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
   const aiRateLimiter = createRateLimiter({ windowMs: 5 * 60_000, maxRequests: 35 });
+  const mutationRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 90 });
 
   const getClientIp = (req: express.Request): string => {
     const fwd = req.headers['x-forwarded-for'];
@@ -889,6 +916,10 @@ export function createApiApp(): express.Express {
 
   app.get('/api/social/notebooks/:notebookId', async (req, res) => {
     const { notebookId } = req.params;
+    if (!isValidNotebookId(notebookId)) {
+      res.status(400).json({ error: 'Invalid notebook id' });
+      return;
+    }
     const sb = getSupabaseAdminClient();
     if (sb) {
       const { data } = await sb
@@ -913,6 +944,11 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/social/notebooks/sync', async (req, res) => {
+    const rl = mutationRateLimiter(`social-sync:${getClientIp(req)}`);
+    if (!rl.allowed) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+      return;
+    }
     try {
       const identity = await resolveRequestIdentity(req);
       if (!identity) {
@@ -929,7 +965,7 @@ export function createApiApp(): express.Express {
       };
 
       const nbId = notebook && typeof notebook.id === 'string' ? notebook.id.trim() : '';
-      if (!nbId || nbId.length > 128) {
+      if (!isValidNotebookId(nbId)) {
         res.status(400).json({ error: 'Missing or invalid notebook id' });
         return;
       }
@@ -968,7 +1004,7 @@ export function createApiApp(): express.Express {
         )
           .trim()
           .slice(0, 120);
-        const cleanAvatar = String(authorAvatarUrl || notebook?.authorAvatarUrl || '').slice(0, 400000);
+        const cleanAvatar = sanitizeImageUrl(authorAvatarUrl || notebook?.authorAvatarUrl, 400_000);
         const cleanBio = String(authorBio || notebook?.authorBio || '').slice(0, 400);
         const nextPages = Array.isArray(pages)
           ? pages.slice(0, 200)
@@ -978,6 +1014,7 @@ export function createApiApp(): express.Express {
         const nextNotebook = {
           ...notebook,
           ownerId: cleanOwner,
+          coverElements: sanitizeCoverElements(notebook?.coverElements),
           isPublic: true,
           likesCount,
           likedBy,
@@ -1044,20 +1081,22 @@ export function createApiApp(): express.Express {
         .trim()
         .slice(0, 120);
 
+      const cleanLocalAvatar = sanitizeImageUrl(authorAvatarUrl || notebook?.authorAvatarUrl, 400_000);
       const updatedRecord: StoredPublicNotebookRecord = {
         notebookId: nbId,
         ownerUid: cleanOwner,
         authorName: cleanAuthorName,
-        authorAvatarUrl: authorAvatarUrl || (notebook?.authorAvatarUrl as string | undefined),
+        authorAvatarUrl: cleanLocalAvatar || undefined,
         authorBio: (authorBio || (notebook?.authorBio as string | undefined) || '').slice(0, 400),
         notebook: {
           ...notebook,
           ownerId: cleanOwner,
+          coverElements: sanitizeCoverElements(notebook?.coverElements),
           isPublic: true,
           likesCount,
           likedBy,
           authorName: cleanAuthorName,
-          authorAvatarUrl: authorAvatarUrl || notebook?.authorAvatarUrl,
+          authorAvatarUrl: cleanLocalAvatar || undefined,
           authorBio: (authorBio || (notebook?.authorBio as string | undefined) || '').slice(0, 400),
         },
         pages: Array.isArray(pages) ? pages.slice(0, 200) : existing?.pages || [],
@@ -1085,6 +1124,11 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/social/notebooks/:notebookId/like', async (req, res) => {
+    const rl = mutationRateLimiter(`social-like:${getClientIp(req)}`);
+    if (!rl.allowed) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+      return;
+    }
     try {
       const identity = await resolveRequestIdentity(req);
       if (!identity) {
@@ -1093,6 +1137,10 @@ export function createApiApp(): express.Express {
       }
 
       const { notebookId } = req.params;
+      if (!isValidNotebookId(notebookId)) {
+        res.status(400).json({ error: 'Invalid notebook id' });
+        return;
+      }
       const cleanVoter = identity.uid;
       const sb = getSupabaseAdminClient();
 
@@ -1211,6 +1259,11 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/social/profile', async (req, res) => {
+    const rl = mutationRateLimiter(`social-profile:${getClientIp(req)}`);
+    if (!rl.allowed) {
+      res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+      return;
+    }
     try {
       const identity = await resolveRequestIdentity(req);
       if (!identity) {
@@ -1226,7 +1279,7 @@ export function createApiApp(): express.Express {
       const cleanUid = identity.uid;
       const cleanName = (displayName || identity.displayName || 'Study Writer').trim().slice(0, 120);
       const cleanBio = typeof bio === 'string' ? bio.slice(0, 400) : '';
-      const cleanAvatar = typeof avatarUrl === 'string' ? avatarUrl.slice(0, 400000) : '';
+      const cleanAvatar = sanitizeImageUrl(avatarUrl, 400_000);
 
       const sb = getSupabaseAdminClient();
       if (sb) {
@@ -1841,9 +1894,14 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/cloud-sync/:uid', async (req, res) => {
+    const rl = mutationRateLimiter(`cloud-sync:${getClientIp(req)}`);
+    if (!rl.allowed) {
+      res.status(429).json({ error: 'Too many sync requests. Please wait a moment.' });
+      return;
+    }
     try {
       const { uid } = req.params;
-      if (!uid) {
+      if (!uid || uid.length > 128) {
         res.status(400).json({ error: 'Missing uid' });
         return;
       }
@@ -1879,34 +1937,46 @@ export function createApiApp(): express.Express {
 
       const sb = getSupabaseAdminClient();
       if (sb) {
+        const failIfError = (err: { message?: string } | null, label: string) => {
+          if (err) {
+            throw new Error(`Sync failed (${label})`);
+          }
+        };
+
         if (profile) {
-          await sb.from('profiles').upsert(mapProfileApiToRow(profile, uid));
+          const { error } = await sb.from('profiles').upsert(mapProfileApiToRow(profile, uid));
+          failIfError(error, 'profile');
         }
         if (Array.isArray(notebooks)) {
-          for (const nb of notebooks) {
+          for (const nb of notebooks.slice(0, 200)) {
             if (typeof nb.id === 'string' && !nb.id.startsWith('sample-')) {
-              await sb.from('notebooks').upsert(mapNotebookApiToRow(nb, uid));
+              const { error } = await sb.from('notebooks').upsert(mapNotebookApiToRow(nb, uid));
+              failIfError(error, 'notebook');
             }
           }
         }
         if (pagesByNotebook && typeof pagesByNotebook === 'object') {
           for (const [nbId, list] of Object.entries(pagesByNotebook)) {
             if (nbId.startsWith('sample-') || !Array.isArray(list)) continue;
-            for (const pg of list) {
+            for (const pg of list.slice(0, 500)) {
               if (typeof pg.id === 'string') {
-                await sb
+                const { error } = await sb
                   .from('notebook_pages')
                   .upsert(mapPageApiToRow(pg, nbId, uid));
+                failIfError(error, 'page');
               }
             }
           }
         }
         if (upsertNotebook && typeof upsertNotebook.id === 'string' && !upsertNotebook.id.startsWith('sample-')) {
-          await sb.from('notebooks').upsert(mapNotebookApiToRow(upsertNotebook, uid));
+          const { error } = await sb.from('notebooks').upsert(mapNotebookApiToRow(upsertNotebook, uid));
+          failIfError(error, 'upsertNotebook');
         }
         if (deleteNotebookId && typeof deleteNotebookId === 'string') {
-          await sb.from('notebook_pages').delete().eq('notebook_id', deleteNotebookId).eq('owner_id', uid);
-          await sb.from('notebooks').delete().eq('id', deleteNotebookId).eq('owner_id', uid);
+          const { error: e1 } = await sb.from('notebook_pages').delete().eq('notebook_id', deleteNotebookId).eq('owner_id', uid);
+          failIfError(e1, 'deletePages');
+          const { error: e2 } = await sb.from('notebooks').delete().eq('id', deleteNotebookId).eq('owner_id', uid);
+          failIfError(e2, 'deleteNotebook');
           await sb.from('public_notebooks').delete().eq('notebook_id', deleteNotebookId).eq('owner_uid', uid);
         }
         if (
@@ -1916,17 +1986,19 @@ export function createApiApp(): express.Express {
           upsertPage.page &&
           typeof upsertPage.page.id === 'string'
         ) {
-          await sb
+          const { error } = await sb
             .from('notebook_pages')
             .upsert(mapPageApiToRow(upsertPage.page, upsertPage.notebookId, uid));
+          failIfError(error, 'upsertPage');
         }
         if (deletePage && deletePage.notebookId && deletePage.pageId) {
-          await sb
+          const { error: delErr } = await sb
             .from('notebook_pages')
             .delete()
             .eq('notebook_id', deletePage.notebookId)
             .eq('id', deletePage.pageId)
             .eq('owner_id', uid);
+          failIfError(delErr, 'deletePage');
           const { data: remaining } = await sb
             .from('notebook_pages')
             .select('id, page_number')
@@ -2031,6 +2103,15 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      const maxExpiresAt = Date.now() + 366 * 24 * 60 * 60 * 1000;
+      const clampedExpiresAt = Math.min(Math.floor(loan.expiresAt), maxExpiresAt);
+      const safeLoanNotebook = {
+        ...notebook,
+        coverElements: sanitizeCoverElements(notebook.coverElements),
+        authorAvatarUrl: sanitizeImageUrl(notebook.authorAvatarUrl, 400_000) || undefined,
+      };
+      const safeLoan = { ...loan, revoked: Boolean(loan.revoked), expiresAt: clampedExpiresAt };
+
       const sb = getSupabaseAdminClient();
       if (sb) {
         const { data: existing } = await sb
@@ -2048,11 +2129,11 @@ export function createApiApp(): express.Express {
           id: loan.id,
           owner_uid: identity.uid,
           notebook_id: String(loan.notebookId || notebook.id || '').slice(0, 128),
-          loan: { ...loan, revoked: Boolean(loan.revoked) },
-          notebook,
+          loan: safeLoan,
+          notebook: safeLoanNotebook,
           pages: pages.slice(0, 200),
           revoked: Boolean(loan.revoked),
-          expires_at: Math.floor(loan.expiresAt),
+          expires_at: clampedExpiresAt,
         });
         if (error) {
           res.status(500).json({ error: 'Could not save loan' });
@@ -2070,8 +2151,8 @@ export function createApiApp(): express.Express {
       }
       loansStore[loan.id] = {
         ownerUid: identity.uid,
-        loan: { ...loan, revoked: Boolean(loan.revoked) },
-        notebook,
+        loan: safeLoan,
+        notebook: safeLoanNotebook,
         pages: pages.slice(0, 200),
         updatedAt: Date.now(),
       };
@@ -2161,6 +2242,10 @@ export function createApiApp(): express.Express {
       return;
     }
     const { loanId } = req.params;
+    if (!isValidLoanId(loanId)) {
+      res.status(400).json({ error: 'Invalid loan id' });
+      return;
+    }
     const sb = getSupabaseAdminClient();
     if (sb) {
       const { data: existing } = await sb
@@ -2210,6 +2295,10 @@ export function createApiApp(): express.Express {
       return;
     }
     const { loanId } = req.params;
+    if (!isValidLoanId(loanId)) {
+      res.status(400).json({ error: 'Invalid loan id' });
+      return;
+    }
     const sb = getSupabaseAdminClient();
     if (sb) {
       const { data: existing } = await sb

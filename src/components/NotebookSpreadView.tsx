@@ -68,6 +68,7 @@ import {
   formatLoanRemainingTime,
   generateShortLoanId,
   getCalendarDaysForMonth,
+  getCoverBackdrop,
   getPageDocumentState,
   getThemePalette,
   isLoanActive,
@@ -76,7 +77,7 @@ import {
   stripHtmlToPlainText,
   type PageDocumentState,
 } from '../utils/journalLogic';
-import { sanitizeRichTextHtml } from '../utils/htmlSanitizer';
+import { sanitizeImageUrl, sanitizeRichTextHtml } from '../utils/htmlSanitizer';
 import {
   compressUploadedImageToDataUrl,
   getStudioSamplePhotos,
@@ -734,6 +735,36 @@ async function renderCoverToJpegBytes(
   ctx.fillStyle = notebook.coverColor || '#524035';
   ctx.fillRect(0, 0, widthPx, heightPx);
 
+  // Seamless full-bleed cover artwork beneath binding shadow, spine, and bookplate
+  const backdrop = getCoverBackdrop(notebook.coverElements);
+  const safeBackdropUrl = backdrop ? sanitizeImageUrl(backdrop.dataUrl) : '';
+  if (backdrop && safeBackdropUrl) {
+    const loadedBackdrop = await loadImageForCanvas(safeBackdropUrl);
+    if (loadedBackdrop) {
+      try {
+        const natW = Math.max(1, loadedBackdrop.img.naturalWidth);
+        const natH = Math.max(1, loadedBackdrop.img.naturalHeight);
+        const isContain = backdrop.objectFit === 'contain';
+        const baseScale = isContain
+          ? Math.min(widthPx / natW, heightPx / natH)
+          : Math.max(widthPx / natW, heightPx / natH);
+        const zoom = Math.max(1, Math.min(2.5, backdrop.scale ?? 1));
+        const drawW = natW * baseScale * zoom;
+        const drawH = natH * baseScale * zoom;
+        const posX = Math.max(0, Math.min(100, backdrop.positionX ?? 50)) / 100;
+        const posY = Math.max(0, Math.min(100, backdrop.positionY ?? 50)) / 100;
+        const drawX = (widthPx - drawW) * posX;
+        const drawY = (heightPx - drawH) * posY;
+        ctx.save();
+        ctx.globalAlpha = Math.max(0.2, Math.min(1, backdrop.opacity ?? 1));
+        ctx.drawImage(loadedBackdrop.img, drawX, drawY, drawW, drawH);
+        ctx.restore();
+      } finally {
+        loadedBackdrop.cleanup();
+      }
+    }
+  }
+
   const isTopBound = notebook.bindingStyle === 'top-bound';
   if (isTopBound) {
     // Top-bound spiral spine shading & horizontal wire coils along top edge
@@ -778,11 +809,11 @@ async function renderCoverToJpegBytes(
   }
 
   const coverPhotos = (notebook.coverElements || []).filter(
-    (el) => el.kind === 'photo' && Boolean(el.dataUrl),
+    (el) => el.kind === 'photo' && Boolean(sanitizeImageUrl(el.dataUrl)),
   );
   if (coverPhotos.length > 0) {
     const loadedCoverImgs = await Promise.all(
-      coverPhotos.map((el) => loadImageForCanvas(el.dataUrl || '')),
+      coverPhotos.map((el) => loadImageForCanvas(sanitizeImageUrl(el.dataUrl))),
     );
     coverPhotos.forEach((el, idx) => {
       const loaded = loadedCoverImgs[idx];
@@ -2494,12 +2525,30 @@ export const NotebookSpreadView: React.FC<NotebookSpreadViewProps> = ({
       <div className="hidden print-only-sheet">
         {pdfScope === 'notebook' && pdfIncludeCover && (
           <div
-            className="print-page-break w-full min-h-screen flex flex-col items-center justify-center p-16 text-center"
+            className="print-page-break relative w-full min-h-screen flex flex-col items-center justify-center p-16 text-center overflow-hidden"
             style={{ backgroundColor: notebook.coverColor }}
           >
+            {(() => {
+              const printBackdrop = getCoverBackdrop(notebook.coverElements);
+              const safePrintBackdrop = printBackdrop ? sanitizeImageUrl(printBackdrop.dataUrl) : '';
+              if (!printBackdrop || !safePrintBackdrop) return null;
+              return (
+                <img
+                  src={safePrintBackdrop}
+                  alt=""
+                  className="absolute inset-0 w-full h-full pointer-events-none"
+                  style={{
+                    objectFit: printBackdrop.objectFit === 'contain' ? 'contain' : 'cover',
+                    objectPosition: `${printBackdrop.positionX ?? 50}% ${printBackdrop.positionY ?? 50}%`,
+                    opacity: printBackdrop.opacity ?? 1,
+                    mixBlendMode: printBackdrop.blendMode || 'normal',
+                  }}
+                />
+              );
+            })()}
             {!notebook.hideTitleBox && (
               <div
-                className="px-12 py-10 rounded-[12px] border-2 border-[#524035]/30 max-w-lg"
+                className="relative z-10 px-12 py-10 rounded-[12px] border-2 border-[#524035]/30 max-w-lg"
                 style={{
                   backgroundColor: notebook.titleBgColor || '#FAF6F0',
                   color: notebook.titleTextColor || '#2C241E',

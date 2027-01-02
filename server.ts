@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
 import { createApiApp, sanitizeServerVoiceTranscript } from './server/apiApp.ts';
+import { isSameOriginRequest } from './server/securityUtils.ts';
 
 dotenv.config();
 
@@ -35,15 +36,64 @@ async function startServer() {
 
   // Real-time streaming speech-to-text bridge via Gemini Live API (local/node runtime;
   // Vercel serverless automatically falls back to POST /api/journal/transcribe).
-  const voiceWss = new WebSocketServer({ noServer: true });
+  const MAX_WS_PAYLOAD_BYTES = 256 * 1024;
+  const MAX_AUDIO_CHUNK_CHARS = 160_000;
+  const MAX_CONNECTIONS_PER_IP = 3;
+  const MAX_SESSION_DURATION_MS = 5 * 60_000;
+  const activeWsByIp = new Map<string, number>();
+
+  const voiceWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+  });
+
+  const getUpgradeIp = (request: http.IncomingMessage): string => {
+    const fwd = request.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) {
+      return fwd.split(',')[0].trim();
+    }
+    return request.socket?.remoteAddress || 'unknown';
+  };
 
   httpServer.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
-    if (reqUrl.pathname === '/ws/voice-transcribe') {
-      voiceWss.handleUpgrade(request, socket, head, (ws) => {
-        voiceWss.emit('connection', ws, request);
-      });
+    if (reqUrl.pathname !== '/ws/voice-transcribe') {
+      return;
     }
+
+    const origin = typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+    const forwardedHost =
+      typeof request.headers['x-forwarded-host'] === 'string'
+        ? request.headers['x-forwarded-host']
+        : undefined;
+    if (origin && !isSameOriginRequest(origin, forwardedHost || request.headers.host)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const clientIp = getUpgradeIp(request);
+    const currentCount = activeWsByIp.get(clientIp) || 0;
+    if (currentCount >= MAX_CONNECTIONS_PER_IP) {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    voiceWss.handleUpgrade(request, socket, head, (ws) => {
+      activeWsByIp.set(clientIp, currentCount + 1);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        const next = (activeWsByIp.get(clientIp) || 1) - 1;
+        if (next <= 0) activeWsByIp.delete(clientIp);
+        else activeWsByIp.set(clientIp, next);
+      };
+      ws.once('close', release);
+      ws.once('error', release);
+      voiceWss.emit('connection', ws, request);
+    });
   });
 
   voiceWss.on('connection', (clientWs: WebSocket) => {
@@ -66,9 +116,14 @@ async function startServer() {
     let isClosed = false;
     const pendingAudioQueue: string[] = [];
 
+    let sessionTimeout: ReturnType<typeof setTimeout> | null = null;
     const closeAll = () => {
       if (isClosed) return;
       isClosed = true;
+      if (sessionTimeout) {
+        clearTimeout(sessionTimeout);
+        sessionTimeout = null;
+      }
       pendingAudioQueue.length = 0;
       if (liveSession) {
         try {
@@ -79,6 +134,14 @@ async function startServer() {
         liveSession = null;
       }
     };
+
+    sessionTimeout = setTimeout(() => {
+      safeSend({ type: 'unavailable', reason: 'session-timeout' });
+      closeAll();
+      if (clientWs.readyState === clientWs.OPEN) {
+        clientWs.close();
+      }
+    }, MAX_SESSION_DURATION_MS);
 
     const safeSend = (payload: Record<string, unknown>) => {
       if (!isClosed && clientWs.readyState === clientWs.OPEN) {
@@ -170,7 +233,12 @@ async function startServer() {
       if (isClosed) return;
       try {
         const msg = JSON.parse(raw.toString()) as { type?: string; data?: string };
-        if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
+        if (
+          msg.type === 'audio' &&
+          typeof msg.data === 'string' &&
+          msg.data.length > 0 &&
+          msg.data.length <= MAX_AUDIO_CHUNK_CHARS
+        ) {
           if (liveSession) {
             liveSession.sendRealtimeInput({
               audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
