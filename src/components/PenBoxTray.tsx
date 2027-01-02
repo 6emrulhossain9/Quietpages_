@@ -80,6 +80,7 @@ interface PenBoxTrayProps {
   onInsertStudioPhoto: (preset: 'sunset' | 'daisies' | 'windowCat' | 'botanical') => void;
   isTranscribing?: boolean;
   onStartTranscribe?: () => void;
+  voiceLanguageLabel?: string;
 }
 
 interface SubMenuItem {
@@ -147,6 +148,7 @@ export const PenBoxTray: React.FC<PenBoxTrayProps> = ({
   onInsertStudioPhoto,
   isTranscribing = false,
   onStartTranscribe,
+  voiceLanguageLabel,
 }) => {
   // Always start with activeRing1 = null when radial menu opens so ONLY the first ring is visible initially
   const [activeRing1, setActiveRing1] = useState<RadialSpokeId | null>(null);
@@ -925,8 +927,20 @@ export const PenBoxTray: React.FC<PenBoxTrayProps> = ({
                       onCloseRadial();
                       onStartTranscribe();
                     }}
-                    aria-label={isTranscribing ? 'Stop Voice Typing' : 'Start Voice Typing'}
-                    title={isTranscribing ? 'Stop Voice Typing' : 'Start Voice Typing'}
+                    aria-label={
+                      isTranscribing
+                        ? 'Stop Voice Typing'
+                        : voiceLanguageLabel
+                          ? `Start Voice Typing (${voiceLanguageLabel})`
+                          : 'Start Voice Typing'
+                    }
+                    title={
+                      isTranscribing
+                        ? 'Stop Voice Typing'
+                        : voiceLanguageLabel
+                          ? `Start Voice Typing (${voiceLanguageLabel})`
+                          : 'Start Voice Typing'
+                    }
                     className={`w-10 h-10 rounded-full flex items-center justify-center transition-transform hover:scale-110 cursor-pointer shadow-lg ${
                       isTranscribing
                         ? 'bg-[#9C3D35] text-white ring-2 ring-white/60'

@@ -24,6 +24,7 @@ import {
   Loader2,
   Lock,
   Menu,
+  Mic,
   PenTool,
   Plus,
   Printer,
@@ -91,6 +92,19 @@ import {
 } from './PageCanvasSurface';
 import { PenBoxTray, type SelectionFormatCommand } from './PenBoxTray';
 import { VoiceRecorder } from './VoiceRecorder';
+import {
+  ACTIVE_VOICE_ENGINE,
+  TINYASR_LANGUAGES,
+  getSavedTinyAsrLanguageId,
+  getSavedVoiceEngineChoice,
+  getTinyAsrLanguageOption,
+  isTinyAsrLanguageCached,
+  preloadTinyAsrLanguage,
+  resolveRadialVoiceAction,
+  saveTinyAsrLanguageId,
+  saveVoiceEngineChoice,
+  type VoiceEngineMode,
+} from '../services/tinyAsrEngine';
 
 interface NotebookSpreadViewProps {
   notebook: Notebook;
@@ -890,8 +904,90 @@ export const NotebookSpreadView: React.FC<NotebookSpreadViewProps> = ({
     isPolishing: false,
     seconds: 0,
     error: null,
+    statusMessage: null,
     hasLiveTranscript: false,
   });
+  const [voiceEngineChoice, setVoiceEngineChoice] = useState<VoiceEngineMode | null>(() =>
+    getSavedVoiceEngineChoice(),
+  );
+  const activeVoiceEngine: VoiceEngineMode = voiceEngineChoice ?? ACTIVE_VOICE_ENGINE;
+  const [voicePromptStep, setVoicePromptStep] = useState<
+    null | 'choose-engine' | 'choose-language'
+  >(null);
+  const [voiceLanguageId, setVoiceLanguageId] = useState<string>(() =>
+    getSavedTinyAsrLanguageId(),
+  );
+  const [isVoiceLangCached, setIsVoiceLangCached] = useState<boolean>(false);
+  const [isPreloadingVoiceLang, setIsPreloadingVoiceLang] = useState<boolean>(false);
+  const selectedVoiceLangOption = getTinyAsrLanguageOption(voiceLanguageId);
+
+  useEffect(() => {
+    if (activeVoiceEngine !== 'tinyasr') return;
+    let cancelled = false;
+    void isTinyAsrLanguageCached(voiceLanguageId).then((cached) => {
+      if (!cancelled) setIsVoiceLangCached(cached);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeVoiceEngine, voiceLanguageId, voiceStatus.isListening]);
+
+  const handleSelectVoiceEngine = useCallback((mode: VoiceEngineMode) => {
+    const saved = saveVoiceEngineChoice(mode);
+    setVoiceEngineChoice(saved);
+  }, []);
+
+  const handleSelectVoiceLanguage = useCallback((nextId: string) => {
+    const saved = saveTinyAsrLanguageId(nextId);
+    setVoiceLanguageId(saved);
+  }, []);
+
+  const handleRadialVoiceClick = useCallback(() => {
+    const action = resolveRadialVoiceAction(voiceEngineChoice, voiceStatus.isListening);
+    if (action === 'stop') {
+      void voiceControllerRef.current?.stopAndWrite();
+    } else if (action === 'pick-engine') {
+      setVoicePromptStep('choose-engine');
+    } else if (action === 'pick-language') {
+      setVoicePromptStep('choose-language');
+    } else {
+      void voiceControllerRef.current?.start({ engine: 'legacy' });
+    }
+  }, [voiceEngineChoice, voiceStatus.isListening]);
+
+  const handlePreloadVoiceLanguage = useCallback(async () => {
+    if (isPreloadingVoiceLang) return;
+    setIsPreloadingVoiceLang(true);
+    setVoiceStatus((prev) => ({ ...prev, error: null }));
+    try {
+      await preloadTinyAsrLanguage(voiceLanguageId, (message) => {
+        setVoiceStatus((prev) => ({ ...prev, statusMessage: message }));
+      });
+      setIsVoiceLangCached(true);
+    } catch (err) {
+      setVoiceStatus((prev) => ({
+        ...prev,
+        statusMessage: null,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Could not download the selected voice language.',
+      }));
+    } finally {
+      setIsPreloadingVoiceLang(false);
+    }
+  }, [isPreloadingVoiceLang, voiceLanguageId]);
+
+  useEffect(() => {
+    if (!voicePromptStep) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setVoicePromptStep(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [voicePromptStep]);
 
   const subscribeVoiceLevels = useCallback(
     (listener: (bars: number[], energy: number) => void) =>
@@ -2218,6 +2314,106 @@ export const NotebookSpreadView: React.FC<NotebookSpreadViewProps> = ({
                 )}
 
                 {!effectiveReadMode && (
+                  <div className="pt-1.5 border-t border-[#524035]/15 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium opacity-80">
+                      <span className="flex items-center gap-1.5">
+                        <Mic className="w-3.5 h-3.5" />
+                        <span>Voice Engine</span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Voice typing engine"
+                      className="grid grid-cols-2 gap-1 p-0.5 rounded-xl border border-[#524035]/15"
+                    >
+                      <button
+                        type="button"
+                        data-testid="menu-voice-engine-tinyasr"
+                        aria-pressed={activeVoiceEngine === 'tinyasr'}
+                        onClick={() => handleSelectVoiceEngine('tinyasr')}
+                        className={`px-2 py-1.5 rounded-lg text-[11px] font-medium cursor-pointer transition-colors ${
+                          activeVoiceEngine === 'tinyasr' ? pal.primaryBtn : pal.secondaryBtn
+                        }`}
+                      >
+                        TinyASR
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="menu-voice-engine-legacy"
+                        aria-pressed={activeVoiceEngine === 'legacy'}
+                        onClick={() => handleSelectVoiceEngine('legacy')}
+                        className={`px-2 py-1.5 rounded-lg text-[11px] font-medium cursor-pointer transition-colors ${
+                          activeVoiceEngine === 'legacy' ? pal.primaryBtn : pal.secondaryBtn
+                        }`}
+                      >
+                        Legacy
+                      </button>
+                    </div>
+
+                    {activeVoiceEngine === 'tinyasr' ? (
+                      <div className="space-y-1.5 pt-0.5">
+                        <label
+                          htmlFor="tinyasr-voice-lang-select"
+                          className="flex items-center justify-between gap-2 text-[11px] font-medium opacity-80"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <Globe className="w-3.5 h-3.5" />
+                            <span>Voice Language</span>
+                          </span>
+                          <span className="font-mono text-[10px] opacity-75">
+                            {isVoiceLangCached
+                              ? 'Ready offline'
+                              : `~${Math.round(selectedVoiceLangOption.approxBytes / 1e6)} MB`}
+                          </span>
+                        </label>
+                        <select
+                          id="tinyasr-voice-lang-select"
+                          data-testid="voice-language-select"
+                          value={voiceLanguageId}
+                          onChange={(e) => handleSelectVoiceLanguage(e.target.value)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer focus:outline-none focus:ring-2 ${pal.secondaryBtn}`}
+                        >
+                          {TINYASR_LANGUAGES.map((lang) => (
+                            <option
+                              key={lang.id}
+                              value={lang.id}
+                              className="text-[#2C2623] bg-[#FAF6F0]"
+                            >
+                              {lang.nativeLabel === lang.label
+                                ? lang.label
+                                : `${lang.nativeLabel} (${lang.label})`}
+                            </option>
+                          ))}
+                        </select>
+                        {!isVoiceLangCached && (
+                          <button
+                            type="button"
+                            data-testid="voice-language-download-btn"
+                            disabled={isPreloadingVoiceLang}
+                            onClick={() => {
+                              setIsMobileSidebarOpen(false);
+                              void handlePreloadVoiceLanguage();
+                            }}
+                            className={`w-full px-2.5 py-1.5 rounded-lg ${pal.secondaryBtn} text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60`}
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>
+                              {isPreloadingVoiceLang
+                                ? `Downloading ${selectedVoiceLangOption.label}…`
+                                : `Download ${selectedVoiceLangOption.label} now`}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <p className={`text-[11px] leading-snug ${pal.textMuted}`}>
+                        Using previous browser and cloud voice typing.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {!effectiveReadMode && (
                   <div className="pt-1.5 border-t border-[#524035]/15 flex items-center gap-1.5">
                     <button
                       type="button"
@@ -2303,6 +2499,26 @@ export const NotebookSpreadView: React.FC<NotebookSpreadViewProps> = ({
         />
       )}
 
+      {voiceStatus.statusMessage && !voiceStatus.isListening && (
+        <div
+          data-testid="voice-transcribe-status"
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 right-2.5 sm:top-16 sm:right-4 z-50 max-w-[calc(100vw-24px)] sm:max-w-xs px-3.5 py-2 rounded-xl bg-[#2A231E] text-[#FAF6F0] border border-[#F5ECE0]/15 text-xs font-medium shadow-lg flex items-center gap-2 no-print"
+        >
+          <span className="inline-block w-2 h-2 rounded-full bg-[#D8B48A] animate-pulse shrink-0" />
+          <span className="truncate">{voiceStatus.statusMessage}</span>
+          <button
+            type="button"
+            aria-label="Cancel voice model loading"
+            onClick={() => voiceControllerRef.current?.cancel()}
+            className="p-0.5 hover:bg-white/15 rounded cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {voiceStatus.error && !voiceStatus.isListening && !voiceStatus.isPolishing && (
         <div
           data-testid="voice-transcribe-error"
@@ -2350,14 +2566,158 @@ export const NotebookSpreadView: React.FC<NotebookSpreadViewProps> = ({
         onUploadPhotoFile={handleUploadPhotoToActivePage}
         onInsertStudioPhoto={handleInsertStudioPhotoToActivePage}
         isTranscribing={voiceStatus.isListening}
-        onStartTranscribe={() => {
-          if (voiceStatus.isListening) {
-            void voiceControllerRef.current?.stopAndWrite();
-          } else {
-            void voiceControllerRef.current?.start();
-          }
-        }}
+        voiceLanguageLabel={
+          voiceEngineChoice === 'tinyasr' ? selectedVoiceLangOption.label : undefined
+        }
+        onStartTranscribe={handleRadialVoiceClick}
       />
+
+      {/* Voice Typing Setup / TinyASR Language Modal */}
+      {voicePromptStep && !effectiveReadMode && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[2px] p-4 no-print"
+          onClick={() => setVoicePromptStep(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="voice-setup-dialog-title"
+            data-testid="voice-setup-dialog"
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-sm rounded-2xl ${pal.modalBg} ${pal.textPrimary} border ${pal.border} shadow-2xl p-5 space-y-4`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2
+                  id="voice-setup-dialog-title"
+                  className="text-base font-semibold tracking-tight"
+                >
+                  {voicePromptStep === 'choose-engine'
+                    ? 'Choose Voice Typing'
+                    : 'Choose Voice Language'}
+                </h2>
+                <p className={`text-xs mt-1 ${pal.textMuted}`}>
+                  {voicePromptStep === 'choose-engine'
+                    ? 'Pick which voice engine you want to use. You can switch anytime in the Notebook menu.'
+                    : 'Select the language you will speak with TinyASR.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close voice setup"
+                onClick={() => setVoicePromptStep(null)}
+                className={`p-1 rounded-lg ${pal.secondaryBtn} cursor-pointer shrink-0`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {voicePromptStep === 'choose-engine' ? (
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  data-testid="voice-prompt-pick-tinyasr"
+                  onClick={() => {
+                    handleSelectVoiceEngine('tinyasr');
+                    setVoicePromptStep('choose-language');
+                  }}
+                  className={`w-full text-left p-3.5 rounded-xl border transition-colors cursor-pointer space-y-1 ${pal.primaryBtn}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold">TinyASR</span>
+                    <span className="text-[10px] font-mono uppercase opacity-85">On-device</span>
+                  </div>
+                  <p className="text-xs opacity-85 leading-snug">
+                    Fast local recognition with 41 languages including Bengali and offline caching.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  data-testid="voice-prompt-pick-legacy"
+                  onClick={() => {
+                    handleSelectVoiceEngine('legacy');
+                    setVoicePromptStep(null);
+                    void voiceControllerRef.current?.start({ engine: 'legacy' });
+                  }}
+                  className={`w-full text-left p-3.5 rounded-xl border transition-colors cursor-pointer space-y-1 ${pal.secondaryBtn}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold">Legacy Voice</span>
+                    <span className="text-[10px] font-mono uppercase opacity-75">Cloud</span>
+                  </div>
+                  <p className="text-xs leading-snug opacity-80">
+                    Uses the previous browser and cloud voice typing. Stays selected until you change it in the menu.
+                  </p>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="voice-prompt-lang-select"
+                    className="flex items-center justify-between gap-2 text-xs font-medium"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>Language</span>
+                    </span>
+                    <span className={`font-mono text-[10px] ${pal.textMuted}`}>
+                      {isVoiceLangCached
+                        ? 'Ready offline'
+                        : `~${Math.round(selectedVoiceLangOption.approxBytes / 1e6)} MB on first use`}
+                    </span>
+                  </label>
+                  <select
+                    id="voice-prompt-lang-select"
+                    data-testid="voice-prompt-lang-select"
+                    value={voiceLanguageId}
+                    onChange={(e) => handleSelectVoiceLanguage(e.target.value)}
+                    className={`w-full px-3 py-2 rounded-xl border text-sm cursor-pointer focus:outline-none focus:ring-2 ${pal.secondaryBtn}`}
+                  >
+                    {TINYASR_LANGUAGES.map((lang) => (
+                      <option
+                        key={lang.id}
+                        value={lang.id}
+                        className="text-[#2C2623] bg-[#FAF6F0]"
+                      >
+                        {lang.nativeLabel === lang.label
+                          ? lang.label
+                          : `${lang.nativeLabel} (${lang.label})`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setVoicePromptStep(null)}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-medium cursor-pointer ${pal.secondaryBtn}`}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="voice-prompt-start-btn"
+                    onClick={() => {
+                      const chosenLang = voiceLanguageId;
+                      setVoicePromptStep(null);
+                      void voiceControllerRef.current?.start({
+                        engine: 'tinyasr',
+                        languageId: chosenLang,
+                      });
+                    }}
+                    className={`px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${pal.primaryBtn}`}
+                  >
+                    <Mic className="w-3.5 h-3.5" />
+                    <span>Start ({selectedVoiceLangOption.label})</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 3. Single-Page Physical Notebook Stage (Full-width page on mobile <640px; Classic framed pad on PC sm+) */}
       <main
@@ -2483,6 +2843,8 @@ export const NotebookSpreadView: React.FC<NotebookSpreadViewProps> = ({
                     }}
                     voiceControllerRef={voiceControllerRef}
                     onVoiceStateChange={setVoiceStatus}
+                    voiceEngineMode={activeVoiceEngine}
+                    voiceLanguageId={voiceLanguageId}
                   />
                 </div>
               )}

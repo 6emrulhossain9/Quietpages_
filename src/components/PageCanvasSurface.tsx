@@ -62,9 +62,20 @@ import {
 import { sanitizeRichTextHtml } from '../utils/htmlSanitizer';
 import { playEraserSound, playPenScratchSound } from '../utils/soundEffects';
 import { INK_PALETTE, type SelectionFormatCommand } from './PenBoxTray';
+import {
+  ACTIVE_VOICE_ENGINE,
+  startTinyAsrSession,
+  type TinyAsrSessionHandle,
+  type VoiceEngineMode,
+} from '../services/tinyAsrEngine';
+
+export interface VoiceStartOptions {
+  engine?: VoiceEngineMode;
+  languageId?: string;
+}
 
 export interface PageCanvasVoiceHandle {
-  start: () => Promise<void>;
+  start: (options?: VoiceStartOptions) => Promise<void>;
   stopAndWrite: () => Promise<void>;
   cancel: () => void;
   subscribeLevels: (listener: (bars: number[], energy: number) => void) => () => void;
@@ -76,6 +87,7 @@ export interface PageVoiceStatus {
   hasLiveTranscript: boolean;
   seconds: number;
   error: string | null;
+  statusMessage?: string | null;
 }
 
 interface PageCanvasSurfaceProps {
@@ -98,6 +110,8 @@ interface PageCanvasSurfaceProps {
   ) => void;
   voiceControllerRef?: React.MutableRefObject<PageCanvasVoiceHandle | null>;
   onVoiceStateChange?: (status: PageVoiceStatus) => void;
+  voiceEngineMode?: VoiceEngineMode;
+  voiceLanguageId?: string;
 }
 
 const LOGICAL_WIDTH = 1000;
@@ -245,6 +259,8 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
   onRegisterSelectionFormatHandler,
   voiceControllerRef,
   onVoiceStateChange,
+  voiceEngineMode,
+  voiceLanguageId,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -283,6 +299,10 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
   const [hasLiveTranscript, setHasLiveTranscript] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceStatusMessage, setVoiceStatusMessage] = useState<string | null>(null);
+  const tinyAsrSessionRef = useRef<TinyAsrSessionHandle | null>(null);
+  const tinyAsrCancelRequestedRef = useRef<boolean>(false);
+  const activeSessionEngineRef = useRef<VoiceEngineMode>(ACTIVE_VOICE_ENGINE);
   const spokenDraftRef = useRef<string>('');
   const voiceFinalTextRef = useRef<string>('');
   const voiceInterimTextRef = useRef<string>('');
@@ -1591,6 +1611,12 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
 
   const stopAllVoiceStreams = useCallback(() => {
     voiceActiveIntentRef.current = false;
+    tinyAsrCancelRequestedRef.current = true;
+    if (tinyAsrSessionRef.current) {
+      const activeTinyAsr = tinyAsrSessionRef.current;
+      tinyAsrSessionRef.current = null;
+      activeTinyAsr.cancel();
+    }
     stopAudioLevelAnalyser();
     if (liveChunkIntervalRef.current) {
       window.clearInterval(liveChunkIntervalRef.current);
@@ -1692,6 +1718,7 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
       hasLiveTranscript,
       seconds: recordingSeconds,
       error: voiceError,
+      statusMessage: voiceStatusMessage,
     });
   }, [
     isTranscribingOpen,
@@ -1699,6 +1726,7 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
     hasLiveTranscript,
     recordingSeconds,
     voiceError,
+    voiceStatusMessage,
     onVoiceStateChange,
   ]);
 
@@ -1713,7 +1741,7 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
     [],
   );
 
-  const startVoiceTranscribeSession = useCallback(async () => {
+  const startVoiceTranscribeSession = useCallback(async (options?: VoiceStartOptions) => {
     if (effectiveReadOnly || voiceStoppingRef.current) return;
     stopAllVoiceStreams();
     removeLiveVoiceAnchor();
@@ -1738,9 +1766,77 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
     voiceStartTimeRef.current = Date.now();
     voiceActiveIntentRef.current = true;
     voiceStoppingRef.current = false;
+    tinyAsrCancelRequestedRef.current = false;
+    const resolvedEngine: VoiceEngineMode = options?.engine ?? voiceEngineMode ?? ACTIVE_VOICE_ENGINE;
+    const resolvedLangId = options?.languageId ?? voiceLanguageId;
+    activeSessionEngineRef.current = resolvedEngine;
     setHasLiveTranscript(false);
     setVoiceError(null);
+    setVoiceStatusMessage(null);
     setRecordingSeconds(0);
+
+    // On-device TinyASR branch (users can switch between TinyASR and Legacy in Notebook menu).
+    if (resolvedEngine === 'tinyasr') {
+      try {
+        const handle = await startTinyAsrSession({
+          languageId: resolvedLangId,
+          onStatus: (message) => {
+            if (!tinyAsrCancelRequestedRef.current) {
+              setVoiceStatusMessage(message);
+            }
+          },
+          onReady: () => {
+            if (tinyAsrCancelRequestedRef.current) return;
+            setVoiceStatusMessage(null);
+            setIsTranscribingOpen(true);
+            timerIntervalRef.current = window.setInterval(() => {
+              setRecordingSeconds((prev) => prev + 1);
+            }, 1000);
+          },
+          onTranscript: (finalText, interimText) => {
+            if (!voiceActiveIntentRef.current) return;
+            voiceFinalTextRef.current = finalText;
+            voiceInterimTextRef.current = interimText;
+            const combined = [finalText, interimText].filter(Boolean).join(' ').trim();
+            spokenDraftRef.current = combined;
+            setHasLiveTranscript(Boolean(combined));
+            updateLiveVoiceAnchorText(finalText, interimText);
+          },
+          onLevel: (bars, energy) => {
+            smoothedBarsRef.current = bars;
+            voiceLevelListenersRef.current.forEach((listener) => {
+              listener(bars, energy);
+            });
+          },
+          onError: (msg) => {
+            setVoiceStatusMessage(null);
+            setVoiceError(msg);
+          },
+        });
+
+        if (tinyAsrCancelRequestedRef.current) {
+          handle.cancel();
+          setVoiceStatusMessage(null);
+          setIsTranscribingOpen(false);
+          return;
+        }
+        tinyAsrSessionRef.current = handle;
+      } catch (err) {
+        voiceActiveIntentRef.current = false;
+        setVoiceStatusMessage(null);
+        setIsTranscribingOpen(false);
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Could not start TinyASR voice recognition.';
+        setVoiceError(
+          /permission|notallowed|denied/i.test(msg)
+            ? 'Microphone access was blocked. Allow mic permission and try again.'
+            : msg,
+        );
+      }
+      return;
+    }
 
     type SpeechResultLike = ArrayLike<{ transcript: string }> & { isFinal?: boolean };
     type SpeechRecInstance = {
@@ -2221,10 +2317,13 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
     startMicAudioAnalyser,
     stopAllVoiceStreams,
     updateLiveVoiceAnchorText,
+    voiceEngineMode,
+    voiceLanguageId,
   ]);
 
   const cancelVoiceTranscribeSession = useCallback(() => {
     voiceStoppingRef.current = false;
+    tinyAsrCancelRequestedRef.current = true;
     stopAllVoiceStreams();
     removeLiveVoiceAnchor();
     spokenDraftRef.current = '';
@@ -2236,6 +2335,7 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
     voiceInterimTextRef.current = '';
     audioChunksRef.current = [];
     setHasLiveTranscript(false);
+    setVoiceStatusMessage(null);
     setIsTranscribingOpen(false);
     setIsPolishingVoice(false);
   }, [removeLiveVoiceAnchor, stopAllVoiceStreams]);
@@ -2358,6 +2458,42 @@ export const PageCanvasSurface: React.FC<PageCanvasSurfaceProps> = ({
       liveVoiceAnchorRef.current.setAttribute('data-polishing', 'true');
     }
     try {
+      // On-device TinyASR stop path (commits punctuated transcript locally).
+      if (activeSessionEngineRef.current === 'tinyasr') {
+        if (!tinyAsrSessionRef.current) {
+          tinyAsrCancelRequestedRef.current = true;
+          removeLiveVoiceAnchor();
+          setVoiceStatusMessage(null);
+          setHasLiveTranscript(false);
+          setIsTranscribingOpen(false);
+          return;
+        }
+        const activeTinyAsr = tinyAsrSessionRef.current;
+        tinyAsrSessionRef.current = null;
+        if (timerIntervalRef.current) {
+          window.clearInterval(timerIntervalRef.current);
+          timerIntervalRef.current = null;
+        }
+        const elapsedMs = Date.now() - voiceStartTimeRef.current;
+        const tinyText = (await activeTinyAsr.stop()).trim();
+        const cleaned = sanitizeVoiceTranscriptResult(tinyText, Boolean(tinyText));
+        if (cleaned) {
+          insertDictatedTextIntoEditor(cleaned);
+        } else {
+          removeLiveVoiceAnchor();
+          if (elapsedMs > 900) {
+            setVoiceError('No speech detected.');
+          }
+        }
+        spokenDraftRef.current = '';
+        voiceFinalTextRef.current = '';
+        voiceInterimTextRef.current = '';
+        setVoiceStatusMessage(null);
+        setHasLiveTranscript(false);
+        setIsTranscribingOpen(false);
+        return;
+      }
+
       let audioBase64 = '';
       let mimeType = 'audio/webm';
 
